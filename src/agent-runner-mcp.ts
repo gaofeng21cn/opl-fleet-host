@@ -22,6 +22,10 @@ const SERVER_INFO = {
 };
 
 const SUPPORTED_PROTOCOL_VERSION = '2024-11-05';
+const BACKEND_ENUM =
+  process.env.OPL_BRIDGE_ENABLE_MOCK === '1'
+    ? ['codex', 'dsh', 'claude', 'agy', 'mock']
+    : ['codex', 'dsh', 'claude', 'agy'];
 let localJobManager: JobManager | null = null;
 
 function getLocalJobManager(): JobManager {
@@ -64,7 +68,7 @@ const TOOLS = [
       properties: {
         backend: {
           type: 'string',
-          enum: ['codex', 'dsh', 'claude', 'agy', 'mock'],
+          enum: BACKEND_ENUM,
           title: '执行助手',
           description: '选择本机已安装的任务助手。',
         },

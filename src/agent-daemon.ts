@@ -8,6 +8,7 @@ import { executeRunnerTool } from './runner-core.ts';
 import type { RunnerToolArgs } from './runner-core.ts';
 
 const DAEMON_VERSION = '0.2.0';
+const MAX_RPC_LINE_BYTES = 4 * 1024 * 1024;
 
 export interface DaemonPaths {
   stateRoot: string;
@@ -114,9 +115,16 @@ export async function startAgentDaemon({
   fs.mkdirSync(paths.stateRoot, { recursive: true, mode: 0o700 });
   fs.mkdirSync(paths.ipcReqDir, { recursive: true, mode: 0o700 });
   fs.mkdirSync(paths.ipcResDir, { recursive: true, mode: 0o700 });
+  for (const dirPath of [paths.stateRoot, paths.ipcDir, paths.ipcReqDir, paths.ipcResDir]) {
+    try {
+      fs.chmodSync(dirPath, 0o700);
+    } catch {
+      // ignore
+    }
+  }
 
   const token = ensureToken(paths.tokenPath);
-  const jobManager = new JobManager();
+  const jobManager = new JobManager(stateRoot);
   const startedAt = new Date().toISOString();
 
   async function handleRpc(req: DaemonRpcRequest): Promise<DaemonRpcResponse> {
@@ -161,9 +169,23 @@ export async function startAgentDaemon({
     }
     const unixServer = net.createServer((conn) => {
       conn.setEncoding('utf8');
+      conn.on('error', () => {
+        // ignore broken client connections
+      });
       let buf = '';
       conn.on('data', (chunk: string) => {
         buf += chunk;
+        if (Buffer.byteLength(buf, 'utf8') > MAX_RPC_LINE_BYTES) {
+          if (!conn.destroyed && conn.writable) {
+            conn.end(
+              `${JSON.stringify({ id: null, ok: false, error: 'Request payload too large' })}\n`,
+            );
+          } else {
+            conn.destroy();
+          }
+          buf = '';
+          return;
+        }
         let idx: number;
         while ((idx = buf.indexOf('\n')) !== -1) {
           const line = buf.slice(0, idx).trim();
@@ -174,7 +196,9 @@ export async function startAgentDaemon({
             try {
               req = JSON.parse(line) as DaemonRpcRequest;
             } catch {
-              conn.write(`${JSON.stringify({ id: null, ok: false, error: 'Invalid JSON' })}\n`);
+              if (!conn.destroyed && conn.writable) {
+                conn.write(`${JSON.stringify({ id: null, ok: false, error: 'Invalid JSON' })}\n`);
+              }
               return;
             }
             const resp = await handleRpc(req);
@@ -298,7 +322,7 @@ export async function startAgentDaemon({
       await new Promise<void>((resolve) => closingServer.close(() => resolve()));
     }
     try {
-      await jobManager.sharedCodexClient?.close?.();
+      await jobManager.shutdown();
     } catch {
       // ignore
     }

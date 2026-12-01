@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 import readline from 'node:readline';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { startAgentDaemon } from '../src/agent-daemon.ts';
+import { CodexAppServerClient } from '../src/codex-app-server.ts';
+import { requestDaemon } from '../src/daemon-client.ts';
 
 interface JsonRpcMessage {
   id?: number;
@@ -887,5 +891,252 @@ test('standalone opl-agent-daemon serves thin MCP proxy over Unix socket and zer
     daemonChild.kill('SIGTERM');
     await new Promise((r) => setTimeout(r, 150));
     fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('mock backend is hidden from start_agent_job schema unless OPL_BRIDGE_ENABLE_MOCK=1', async () => {
+  const stateDir = `/tmp/opl-bridge-test-${process.pid}-schema`;
+  fs.rmSync(stateDir, { recursive: true, force: true });
+  const client = startMcpClient({
+    OPL_BRIDGE_STATE_DIR: stateDir,
+    OPL_BRIDGE_ENABLE_MOCK: '0',
+  });
+  try {
+    await client.call('initialize', { protocolVersion: '2024-11-05' });
+    const toolsResp = await client.call('tools/list');
+    const startTool = toolsResp.result.tools.find((t: any) => t.name === 'start_agent_job');
+    assert.deepEqual(startTool.inputSchema.properties.backend.enum, ['codex', 'dsh', 'claude', 'agy']);
+  } finally {
+    await client.close();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('codex app-server handles schema-compliant approvals by sandbox, cleans listeners on turn/start error, and injects Gateway env', async () => {
+  const stateDir = `/tmp/opl-bridge-test-${process.pid}-codex-hardening`;
+  fs.rmSync(stateDir, { recursive: true, force: true });
+  fs.mkdirSync(stateDir, { recursive: true });
+
+  const approvalLog = path.join(stateDir, 'approvals.jsonl');
+  const scriptPath = path.join(stateDir, 'mock-approval-server.mjs');
+  fs.writeFileSync(
+    scriptPath,
+    `#!/usr/bin/env node
+import fs from 'node:fs';
+import readline from 'node:readline';
+
+const rl = readline.createInterface({ input: process.stdin });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+let seq = 0;
+const pendingApprovals = new Map();
+let nextServerId = 9000;
+
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.id !== undefined && !msg.method) {
+    const entry = pendingApprovals.get(msg.id);
+    if (entry) {
+      pendingApprovals.delete(msg.id);
+      fs.appendFileSync(${JSON.stringify(approvalLog)}, JSON.stringify({ method: entry.method, result: msg.result }) + '\\n');
+      entry.resolve(msg.result);
+    }
+    return;
+  }
+  const p = msg.params || {};
+  if (msg.method === 'initialize') {
+    send({ id: msg.id, result: { serverInfo: { name: 'mock-approval-server' } } });
+    return;
+  }
+  if (msg.method === 'thread/start') {
+    seq += 1;
+    send({ id: msg.id, result: { thread: { id: '01a22fc0-0000-0000-0000-' + String(seq).padStart(12, '0') } } });
+    return;
+  }
+  if (msg.method === 'thread/unsubscribe') {
+    send({ id: msg.id, result: {} });
+    return;
+  }
+  if (msg.method === 'turn/start') {
+    const promptText = p.input?.[0]?.text || '';
+    if (promptText === 'FAIL_START') {
+      send({ id: msg.id, error: { code: -32000, message: 'simulated turn/start rejection' } });
+      return;
+    }
+    const turnId = 'turn_app_' + seq;
+    const threadId = p.threadId;
+    send({ id: msg.id, result: { turn: { id: turnId } } });
+
+    const ask = (method, params) => new Promise((resolve) => {
+      const sid = nextServerId++;
+      pendingApprovals.set(sid, { method, resolve });
+      send({ id: sid, method, params });
+    });
+
+    void (async () => {
+      await ask('item/commandExecution/requestApproval', { threadId, turnId, itemId: 'cmd1', startedAtMs: 1 });
+      await ask('item/permissions/requestApproval', {
+        threadId,
+        turnId,
+        itemId: 'perm1',
+        permissions: { network: { enabled: true } },
+      });
+      await ask('execCommandApproval', { conversationId: threadId, callId: 'c1', command: ['ls'], cwd: p.cwd, parsedCmd: [] });
+      send({
+        method: 'item/agentMessage/delta',
+        params: {
+          threadId,
+          turnId,
+          itemId: 'msg_' + seq,
+          delta: 'gw=' + (process.env.OPENAI_API_KEY || '') + '|' + (process.env.OPENAI_BASE_URL || ''),
+        },
+      });
+      send({
+        method: 'turn/completed',
+        params: { threadId, turn: { id: turnId, status: 'completed' } },
+      });
+    })();
+  }
+});
+`,
+    { mode: 0o755 },
+  );
+
+  const gwCfgPath = path.join(stateDir, 'gateway.json');
+  fs.writeFileSync(
+    gwCfgPath,
+    JSON.stringify({
+      base_url: 'https://gateway.medopl.com/v1',
+      openai_api_key: 'sk-opl-openai-test',
+    }),
+    { mode: 0o600 },
+  );
+
+  const client = new CodexAppServerClient({
+    binary: process.execPath,
+    args: [scriptPath],
+    cwd: REPO_DIR,
+    env: { ...process.env, OPENAI_API_KEY: 'sk-opl-openai-test', OPENAI_BASE_URL: 'https://gateway.medopl.com/v1' },
+    idleTimeoutMs: 5000,
+  });
+
+  try {
+    // 1) turn/start error must not leak eventListeners or activeCount
+    await assert.rejects(
+      () => client.runTurn({ workdir: REPO_DIR, prompt: 'FAIL_START', sandbox: 'workspace-write' }),
+      /simulated turn\/start rejection/,
+    );
+    assert.equal(client.eventListeners.size, 0);
+    assert.equal(client.activeCount, 0);
+
+    // 2) workspace-write approves command, permissions, and legacy execCommandApproval
+    const wwRun = await client.runTurn({ workdir: REPO_DIR, prompt: 'run-ww', sandbox: 'workspace-write' });
+    const wwDone = await wwRun.completion;
+    assert.equal(wwDone.finalMessage, 'gw=sk-opl-openai-test|https://gateway.medopl.com/v1');
+
+    // 3) read-only declines all three approval types
+    const roRun = await client.runTurn({ workdir: REPO_DIR, prompt: 'run-ro', sandbox: 'read-only' });
+    await roRun.completion;
+
+    const approvals = fs
+      .readFileSync(approvalLog, 'utf8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l));
+    assert.equal(approvals.length, 6);
+    assert.deepEqual(approvals[0].result, { decision: 'accept' });
+    assert.deepEqual(approvals[1].result, { permissions: { network: { enabled: true } }, scope: 'turn' });
+    assert.deepEqual(approvals[2].result, { decision: 'approved' });
+    assert.deepEqual(approvals[3].result, { decision: 'decline' });
+    assert.deepEqual(approvals[4].result, { permissions: {}, scope: 'turn' });
+    assert.deepEqual(approvals[5].result, { decision: { denied: { rejection: 'Read-only sandbox mode' } } });
+    assert.equal(client.eventListeners.size, 0);
+  } finally {
+    await client.close();
+  }
+
+  // 4) Also verify JobManager injects gateway.json openai_api_key into shared codex app-server
+  const mcpClient = startMcpClient({
+    OPL_BRIDGE_STATE_DIR: stateDir,
+    OPL_GATEWAY_CONFIG_PATH: gwCfgPath,
+    CODEX_BIN: process.execPath,
+    CODEX_APP_SERVER_ARGS: scriptPath,
+  });
+  try {
+    await mcpClient.call('initialize', { protocolVersion: '2024-11-05' });
+    const jobResp = await mcpClient.call('tools/call', {
+      name: 'start_agent_job',
+      arguments: { backend: 'codex', workdir: REPO_DIR, prompt: 'check-gw-env' },
+    });
+    const started = JSON.parse(jobResp.result.content[0].text);
+    const done = await waitForJobDone(mcpClient, started.id);
+    assert.equal(done.status, 'completed');
+    assert.match(done.output_tail, /gw=sk-opl-openai-test\|https:\/\/gateway\.medopl\.com\/v1/);
+  } finally {
+    await mcpClient.close();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('requestDaemon does not replay via file IPC on Unix socket timeout and daemon secures state permissions', async () => {
+  const stateDir = `/tmp/opl-bridge-test-${process.pid}-no-replay`;
+  fs.rmSync(stateDir, { recursive: true, force: true });
+
+  // 1) Verify startAgentDaemon enforces 0700 stateDir and 0600 meta/token/job files
+  const daemon = await startAgentDaemon({ stateRoot: stateDir, enableFileIpc: true });
+  try {
+    assert.equal(fs.statSync(stateDir).mode & 0o777, 0o700);
+    assert.equal(fs.statSync(daemon.paths.metaPath).mode & 0o777, 0o600);
+    assert.equal(fs.statSync(daemon.paths.tokenPath).mode & 0o777, 0o600);
+    const prevMock = process.env.OPL_BRIDGE_ENABLE_MOCK;
+    process.env.OPL_BRIDGE_ENABLE_MOCK = '1';
+    try {
+      const job = daemon.jobManager.startJob({ backend: 'mock', workdir: REPO_DIR, prompt: 'perm-check' });
+      assert.equal(fs.statSync(path.join(stateDir, 'jobs', `${job.id}.json`)).mode & 0o777, 0o600);
+    } finally {
+      if (prevMock === undefined) delete process.env.OPL_BRIDGE_ENABLE_MOCK;
+      else process.env.OPL_BRIDGE_ENABLE_MOCK = prevMock;
+    }
+  } finally {
+    await daemon.stop();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+
+  // 2) Verify Unix socket timeout after connect does NOT fall through to file IPC
+  const hangDir = `/tmp/opl-bridge-test-${process.pid}-hang`;
+  fs.rmSync(hangDir, { recursive: true, force: true });
+  fs.mkdirSync(path.join(hangDir, 'ipc', 'req'), { recursive: true, mode: 0o700 });
+  fs.mkdirSync(path.join(hangDir, 'ipc', 'res'), { recursive: true, mode: 0o700 });
+  const sockPath = path.join(hangDir, 'daemon.sock');
+  fs.writeFileSync(path.join(hangDir, 'daemon.token'), 'test-token-12345678901234567890123456789012\n');
+  fs.writeFileSync(
+    path.join(hangDir, 'daemon.json'),
+    JSON.stringify({
+      pid: process.pid,
+      version: '0.2.0',
+      started_at: new Date().toISOString(),
+      socket_path: sockPath,
+      ipc_dir: path.join(hangDir, 'ipc'),
+      allowed_roots: null,
+    }),
+  );
+
+  const hangServer = net.createServer((conn) => {
+    conn.on('data', () => {
+      // intentionally hang without responding
+    });
+  });
+  await new Promise<void>((resolve) => hangServer.listen(sockPath, resolve));
+  try {
+    const res = await requestDaemon(
+      { action: 'tool', name: 'start_agent_job', args: {} },
+      { stateRoot: hangDir, timeoutMs: 120, forceTransport: 'auto' },
+    );
+    assert.ok(res && res.unavailable === true);
+    assert.match(res.error, /timed out/i);
+    assert.deepEqual(fs.readdirSync(path.join(hangDir, 'ipc', 'req')), []);
+  } finally {
+    await new Promise<void>((resolve) => hangServer.close(() => resolve()));
+    fs.rmSync(hangDir, { recursive: true, force: true });
   }
 });

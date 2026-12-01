@@ -23,6 +23,7 @@ mkdir -p "$MACOS_DIR" "$RES_DIR"
   -O \
   -framework AppKit \
   -framework Foundation \
+  -framework ServiceManagement \
   "$SRC_FILE" \
   -o "$MACOS_DIR/GeminiCompanion"
 
@@ -61,6 +62,8 @@ cat > "$OUT_APP/Contents/Info.plist" <<EOF
   <string>13.0</string>
   <key>LSUIElement</key>
   <true/>
+  <key>OPLCompanionRepoDir</key>
+  <string>${REPO_DIR}</string>
   <key>NSDesktopFolderUsageDescription</key>
   <string>OPL Gemini Companion 需要访问桌面目录以代表本地编码助手执行授权任务。</string>
   <key>NSDocumentsFolderUsageDescription</key>

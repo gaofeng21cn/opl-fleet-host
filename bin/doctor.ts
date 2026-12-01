@@ -20,6 +20,7 @@ interface HandshakeResult {
   serverName?: string;
   serverVersion?: string;
   toolCount?: number;
+  readOnlyCount?: number;
   nonDestructiveCount?: number;
   error?: string;
 }
@@ -64,9 +65,9 @@ function testNonInteractiveMcpHandshake(scriptPath: string): HandshakeResult {
   const res = spawnSync('/bin/sh', ['-c', `"${scriptPath}"`], {
     input: `${initPayload}\n${listPayload}\n`,
     encoding: 'utf8',
-    timeout: 5000,
+    timeout: 6000,
     env: {
-      PATH: '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin',
+      PATH: `${USER_HOME}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin`,
       HOME: USER_HOME || '/tmp',
     },
   });
@@ -82,15 +83,17 @@ function testNonInteractiveMcpHandshake(scriptPath: string): HandshakeResult {
     const listResp = parsed.find((m) => m.id === 2);
     const initResult = initResp?.result as { serverInfo?: { name?: string; version?: string } } | undefined;
     const listResult = listResp?.result as {
-      tools?: Array<{ annotations?: { destructiveHint?: boolean } }>;
+      tools?: Array<{ annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean } }>;
     } | undefined;
     const tools = listResult?.tools ?? [];
+    const readOnlyCount = tools.filter((t) => t?.annotations?.readOnlyHint === true).length;
     const nonDestructiveCount = tools.filter((t) => t?.annotations?.destructiveHint === false).length;
     return {
       ok: Boolean(initResult?.serverInfo && tools.length > 0),
       serverName: initResult?.serverInfo?.name,
       serverVersion: initResult?.serverInfo?.version,
       toolCount: tools.length,
+      readOnlyCount,
       nonDestructiveCount,
     };
   } catch (err) {
@@ -98,11 +101,24 @@ function testNonInteractiveMcpHandshake(scriptPath: string): HandshakeResult {
   }
 }
 
+function formatNodeVersionStatus(ver: string): string {
+  const parts = ver.replace(/^v/, '').split('.').map(Number);
+  const major = parts[0] || 0;
+  const minor = parts[1] || 0;
+  if (major > 22 || (major === 22 && minor >= 18)) {
+    return 'native TypeScript OK';
+  }
+  if (major === 22 && minor >= 6) {
+    return 'compatible via --experimental-strip-types (recommend >= 22.18)';
+  }
+  return 'WARN: Node.js >= 22.18 required';
+}
+
 console.log('=== OPL Gemini Companion · Doctor ===\n');
 
 const macVer = runSafe('/usr/bin/sw_vers', ['-productVersion']);
 console.log(`macOS Version : ${macVer.ok ? macVer.stdout : 'unknown'}`);
-console.log(`Node.js       : ${process.version} (${process.execPath})`);
+console.log(`Node.js       : ${process.version} (${process.execPath}) [${formatNodeVersionStatus(process.version)}]`);
 console.log(`Repo Path     : ${REPO_DIR}\n`);
 
 console.log('1) 桌面操控（优先 cua-driver，缺省时使用 DSH）');
@@ -122,14 +138,20 @@ if (dshBin) {
 }
 
 const daemonStatus = await pingDaemon();
-console.log('\n2) 独立后台守护进程（opl-agent-daemon · 规避双层沙盒）');
+const companionAppPath = '/Applications/Gemini Companion.app';
+const companionInstalled = fs.existsSync(companionAppPath);
+const companionRunning = runSafe('/usr/bin/pgrep', ['-x', 'GeminiCompanion']).ok;
+console.log('\n2) 独立后台守护进程与状态栏伴侣（opl-agent-daemon · 规避双层沙盒）');
+console.log(
+  `   - Gemini Companion.app : ${companionInstalled ? 'INSTALLED' : 'NOT INSTALLED'} (${companionAppPath}) · ${companionRunning ? 'RUNNING' : 'NOT RUNNING'}`,
+);
 if (daemonStatus.running) {
   console.log(
-    `   - daemon  : RUNNING (pid=${daemonStatus.pid}, transport=${daemonStatus.transport}, version=${daemonStatus.version})`,
+    `   - daemon               : RUNNING (pid=${daemonStatus.pid}, transport=${daemonStatus.transport}, version=${daemonStatus.version})`,
   );
 } else {
   console.log(
-    '   - daemon  : NOT RUNNING (可选：在终端运行 npm run daemon:install 启用独立守护进程以避开 MCP 沙盒限制)',
+    '   - daemon               : NOT RUNNING (启动 Gemini Companion.app 或运行 npm run daemon:install 启用独立守护进程)',
   );
 }
 
@@ -176,19 +198,28 @@ if (handshake.ok) {
   console.log(`   - agent-runner-mcp.sh : FAIL (${handshake.error})`);
 }
 
+const desktopHandshake = testNonInteractiveMcpHandshake(desktopScript);
+if (desktopHandshake.ok) {
+  console.log(
+    `   - desktop-mcp.sh      : PASS (server=${desktopHandshake.serverName}@${desktopHandshake.serverVersion}, tools=${desktopHandshake.toolCount}, readOnly=${desktopHandshake.readOnlyCount}, nonDestructive=${desktopHandshake.nonDestructiveCount}/${desktopHandshake.toolCount})`,
+  );
+} else {
+  console.log(`   - desktop-mcp.sh      : FAIL (${desktopHandshake.error})`);
+}
+
 console.log('\n5) Gemini for Mac Local MCP 配置\n');
 console.log('   [MCP #1] 桌面操控');
 console.log('   - Server Name : OPL Desktop Control');
-console.log('   - Description : 后台操控 Mac 桌面和浏览器；优先使用 Cua Driver');
+console.log('   - Description : Background macOS desktop & CDP browser control via Cua Driver');
 console.log(`   - Command     : ${desktopScript}`);
-console.log('   - Sandbox     : 先用 Default mode，按 macOS 提示授予桌面驱动权限\n');
+console.log('   - Sandbox     : 先用 Default mode（若遇 socket EPERM 再切 Custom Access）\n');
 
 console.log('   [MCP #2] 本机任务助手');
 console.log('   - Server Name : OPL Agent Runner');
-console.log('   - Description : 用中文把任务交给本机 Codex、DSH、Claude Code 或 Antigravity');
+console.log('   - Description : Host-daemon runner for Codex (app-server), DSH, Antigravity, and Claude Code');
 console.log(`   - Command     : ${runnerScript}`);
-console.log('   - Sandbox     : 仅开放目标项目与所选助手所需的配置目录；确需联网时开启 Network');
-console.log('   - Approval    : 重载后检查中文任务说明，再按风险配置批准方式\n');
+console.log('   - Sandbox     : Custom Access 放行 /tmp/opl-gemini-companion（走宿主机守护进程即可，目录由 OPL_DAEMON_ALLOWED_ROOTS 守卫）');
+console.log('   - Approval    : 重载并新开对话后开启 Allow always\n');
 
 if (!cuaBin) {
   console.log('Tip: Install Cua Spaces (recommended for macOS 26+) or standalone Cua Driver:');

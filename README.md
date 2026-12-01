@@ -104,7 +104,7 @@ sh bin/build-menubar.sh --install && open "/Applications/Gemini Companion.app"
 
 | 现象 | 原因与解决方法 |
 | --- | --- |
-| **每次调 MCP 都要弹窗点允许** | 所有工具已声明 `destructiveHint: false`。请在 Gemini Connectors **重载 MCP** 并**新开对话**，再勾选自动允许。 |
+| **每次调 MCP 都要弹窗点允许** | `OPL Agent Runner` 全部工具均已声明 `destructiveHint: false`；`OPL Desktop Control` 为只读与安全导航类工具自动补齐 `destructiveHint: false`（同时保留 `cua-driver` 原生对点击、输入等动作的破坏性标注）。请在 Gemini Connectors **重载 MCP** 并**新开对话**，再按需开启 **Allow always**。 |
 | **Codex 报 `waiting for network` / `http/request failed`** | 说明请求未经过宿主机守护进程而被 Gemini 沙盒断网。启动 `Gemini Companion.app` 或运行 `npm run daemon:install`，并确认状态栏显示 `后台服务运行中`。 |
 | **续接线程时报 `already has an active writer`** | Codex 桌面端对已加载线程持有进程级写入锁。可改用不传 `thread_id` 新开持久化线程，或先退出桌面端再续接。 |
 | **调用 `claude` 时报 `requires an OPL Gateway API key`** | 这是内置的 fail-closed 防误扣费保护。请在 `~/.config/opl-gemini-companion/gateway.json` 中填写 `claude_api_key` 后重启服务。 |

@@ -1,0 +1,24 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install devDependencies for typecheck
+        run: npm install --no-package-lock
+      - name: Run TypeScript typecheck
+        run: npm run typecheck
+      - name: Run unit tests
+        run: npm test
+      - name: Build macOS menu bar app
+        run: sh bin/build-menubar.sh

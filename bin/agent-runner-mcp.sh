@@ -6,20 +6,14 @@ REPO_DIR="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
 
 export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:${PATH:-}"
 
-NODE_BIN="${NODE_BIN:-}"
-if [ -z "$NODE_BIN" ]; then
-  if [ -x "/opt/homebrew/bin/node" ]; then
-    NODE_BIN="/opt/homebrew/bin/node"
-  elif [ -x "/usr/local/bin/node" ]; then
-    NODE_BIN="/usr/local/bin/node"
-  else
-    NODE_BIN="$(command -v node || true)"
-  fi
-fi
+. "$SCRIPT_DIR/lib-node.sh"
 
-if [ -z "$NODE_BIN" ] || [ ! -x "$NODE_BIN" ]; then
-  echo "[opl-agent-runner] Error: node binary not found." >&2
+if ! opl_resolve_node; then
+  echo "[opl-agent-runner] Error: Node.js >= 22.18 (or >= 22.6 with strip-types) not found." >&2
   exit 127
 fi
 
-exec "$NODE_BIN" "$REPO_DIR/src/agent-runner-mcp.ts"
+if [ -n "$OPL_NODE_TS_FLAGS" ]; then
+  exec "$OPL_NODE_BIN" "$OPL_NODE_TS_FLAGS" "$REPO_DIR/src/agent-runner-mcp.ts"
+fi
+exec "$OPL_NODE_BIN" "$REPO_DIR/src/agent-runner-mcp.ts"

@@ -5,6 +5,7 @@ import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { resolveBackendCommand, resolveExecutable } from './backends.ts';
+import { resolveBackendGatewayOverrides } from './gateway-env.ts';
 import {
   CodexAppServerClient,
   formatThreadUri,
@@ -18,12 +19,12 @@ import type {
   SteerThreadOptions,
 } from './codex-app-server.ts';
 
-const STATE_ROOT = process.env.OPL_BRIDGE_STATE_DIR || '/tmp/opl-gemini-companion';
-const JOBS_DIR = path.join(STATE_ROOT, 'jobs');
+const DEFAULT_STATE_ROOT = process.env.OPL_BRIDGE_STATE_DIR || '/tmp/opl-gemini-companion';
 const TAIL_MAX_BYTES = 64 * 1024;
 const DEFAULT_MAX_CONCURRENT = 32;
 const DEFAULT_MAX_HISTORY = 200;
 const DEFAULT_CODEX_IDLE_TIMEOUT_MS = 120_000;
+const DEFAULT_MAX_LOG_BYTES = 10 * 1024 * 1024;
 
 export interface GitSummary {
   status_short: string;
@@ -113,8 +114,53 @@ function envPositiveInt(name: string, fallback: number): number {
   return Number.isInteger(raw) && raw > 0 ? raw : fallback;
 }
 
-function ensureJobsDir(): void {
-  fs.mkdirSync(JOBS_DIR, { recursive: true });
+function ensureJobsDir(stateRoot: string, jobsDir: string): void {
+  fs.mkdirSync(stateRoot, { recursive: true, mode: 0o700 });
+  fs.mkdirSync(jobsDir, { recursive: true, mode: 0o700 });
+  for (const dirPath of [stateRoot, jobsDir]) {
+    try {
+      fs.chmodSync(dirPath, 0o700);
+    } catch {
+      // ignore chmod failures on non-owned temp paths
+    }
+  }
+}
+
+interface CappedLogWriter {
+  write: (chunk: Buffer | string) => void;
+  end: () => void;
+}
+
+function createCappedLogWriter(logPath: string, maxBytes: number): CappedLogWriter {
+  const stream = fs.createWriteStream(logPath, { flags: 'a', mode: 0o600 });
+  try {
+    fs.chmodSync(logPath, 0o600);
+  } catch {
+    // ignore
+  }
+  let writtenBytes = 0;
+  try {
+    writtenBytes = fs.statSync(logPath).size;
+  } catch {
+    writtenBytes = 0;
+  }
+  let truncated = false;
+  return {
+    write(chunk: Buffer | string) {
+      if (truncated) return;
+      const bytes = typeof chunk === 'string' ? Buffer.byteLength(chunk, 'utf8') : chunk.length;
+      if (writtenBytes + bytes > maxBytes) {
+        truncated = true;
+        stream.write(`\n[opl-companion] log truncated after ${maxBytes} bytes\n`);
+        return;
+      }
+      writtenBytes += bytes;
+      stream.write(chunk);
+    },
+    end() {
+      stream.end();
+    },
+  };
 }
 
 function isPidAlive(pid: number | null): boolean {
@@ -158,6 +204,8 @@ function safeGitSummary(workdir: string): GitSummary | null {
 }
 
 export class JobManager {
+  stateRoot: string;
+  jobsDir: string;
   maxConcurrent: number;
   maxHistory: number;
   codexIdleTimeoutMs: number;
@@ -167,8 +215,12 @@ export class JobManager {
   timers: Map<string, ReturnType<typeof setTimeout>>;
   sharedCodexClient: CodexAppServerClient | null;
 
-  constructor() {
-    ensureJobsDir();
+  constructor(
+    stateRoot: string = process.env.OPL_BRIDGE_STATE_DIR || DEFAULT_STATE_ROOT,
+  ) {
+    this.stateRoot = stateRoot;
+    this.jobsDir = path.join(stateRoot, 'jobs');
+    ensureJobsDir(this.stateRoot, this.jobsDir);
     this.maxConcurrent = envPositiveInt('OPL_BRIDGE_MAX_CONCURRENT', DEFAULT_MAX_CONCURRENT);
     this.maxHistory = envPositiveInt('OPL_BRIDGE_MAX_HISTORY', DEFAULT_MAX_HISTORY);
     this.codexIdleTimeoutMs = envPositiveInt(
@@ -187,13 +239,13 @@ export class JobManager {
   _loadPersistedJobs(): void {
     let files: string[] = [];
     try {
-      files = fs.readdirSync(JOBS_DIR).filter((name) => name.endsWith('.json'));
+      files = fs.readdirSync(this.jobsDir).filter((name) => name.endsWith('.json'));
     } catch {
       return;
     }
     for (const file of files) {
       try {
-        const raw = fs.readFileSync(path.join(JOBS_DIR, file), 'utf8');
+        const raw = fs.readFileSync(path.join(this.jobsDir, file), 'utf8');
         const job = JSON.parse(raw) as JobRecord;
         if (!job?.id) continue;
         if (job.status === 'running' && !isPidAlive(job.pid)) {
@@ -255,12 +307,13 @@ export class JobManager {
     const appServerArgs = process.env.CODEX_APP_SERVER_ARGS
       ? process.env.CODEX_APP_SERVER_ARGS.split(' ').filter(Boolean)
       : ['app-server'];
+    const gateway = resolveBackendGatewayOverrides('codex');
 
     this.sharedCodexClient = new CodexAppServerClient({
       binary,
       args: appServerArgs,
       cwd: process.env.OPL_USER_HOME || os.homedir() || '/tmp',
-      env: childEnv || this._getChildEnv(),
+      env: { ...(childEnv || this._getChildEnv()), ...gateway.env },
       idleTimeoutMs: this.codexIdleTimeoutMs,
     });
     return this.sharedCodexClient;
@@ -375,8 +428,8 @@ export class JobManager {
 
     const useCodexAppServer = backend === 'codex' && process.env.OPL_CODEX_MODE !== 'exec';
     const id = `job_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
-    const logPath = path.join(JOBS_DIR, `${id}.log`);
-    const metaPath = path.join(JOBS_DIR, `${id}.json`);
+    const logPath = path.join(this.jobsDir, `${id}.log`);
+    const metaPath = path.join(this.jobsDir, `${id}.json`);
     const normalizedThreadId = normalizeThreadId(threadId);
 
     const job: JobRecord = {
@@ -427,7 +480,8 @@ export class JobManager {
       extraArgs,
     });
 
-    const logStream = fs.createWriteStream(logPath, { flags: 'a' });
+    const maxLogBytes = envPositiveInt('OPL_BRIDGE_MAX_LOG_BYTES', DEFAULT_MAX_LOG_BYTES);
+    const logStream = createCappedLogWriter(logPath, maxLogBytes);
     const child = spawn(cmd.binary, cmd.args, {
       cwd: cmd.cwd,
       env: { ...childEnv, ...(cmd.env || {}) },
@@ -460,7 +514,7 @@ export class JobManager {
       job.status = 'failed';
       job.error = err.message;
       job.finished_at = new Date().toISOString();
-      logStream.write(`\n[opl-bridge error] ${err.message}\n`);
+      logStream.write(`\n[opl-companion error] ${err.message}\n`);
       logStream.end();
       this.children.delete(id);
       this._persistMeta(job);
@@ -497,7 +551,8 @@ export class JobManager {
     effectiveTimeoutMs: number;
   }): JobPublicView {
     const client = this._getSharedCodexClient(childEnv);
-    const logStream = fs.createWriteStream(job.log_path, { flags: 'a' });
+    const maxLogBytes = envPositiveInt('OPL_BRIDGE_MAX_LOG_BYTES', DEFAULT_MAX_LOG_BYTES);
+    const logStream = createCappedLogWriter(job.log_path, maxLogBytes);
 
     const runnerState: AppServerRunnerState = { client, interrupt: null };
     this.jobs.set(job.id, job);
@@ -553,7 +608,7 @@ export class JobManager {
           job.error = message;
         }
         job.finished_at = new Date().toISOString();
-        logStream.write(`\n[opl-bridge error] ${message}\n`);
+        logStream.write(`\n[opl-companion error] ${message}\n`);
         this._persistMeta(job);
       } finally {
         this._clearTimer(job.id);
@@ -698,9 +753,43 @@ export class JobManager {
 
   _persistMeta(job: JobRecord): void {
     try {
-      fs.writeFileSync(job.meta_path, JSON.stringify(job, null, 2), 'utf8');
+      const tmpPath = `${job.meta_path}.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
+      fs.writeFileSync(tmpPath, JSON.stringify(job, null, 2), { encoding: 'utf8', mode: 0o600 });
+      fs.renameSync(tmpPath, job.meta_path);
     } catch {
       // ignore disk write issues
+    }
+  }
+
+  async shutdown(): Promise<void> {
+    for (const timer of this.timers.values()) {
+      clearTimeout(timer);
+    }
+    this.timers.clear();
+
+    const now = new Date().toISOString();
+    const interruptPromises: Promise<void>[] = [];
+    for (const job of this.jobs.values()) {
+      if (job.status === 'running') {
+        job.status = 'interrupted';
+        job.finished_at = now;
+        job.error = job.error || 'Daemon shutting down.';
+        this._persistMeta(job);
+      }
+    }
+    for (const jobId of [...this.appServerRunners.keys()]) {
+      interruptPromises.push(this._interruptAppServerRunner(jobId));
+    }
+    for (const [jobId, child] of this.children.entries()) {
+      this._terminateChild(jobId, child);
+    }
+    await Promise.allSettled(interruptPromises);
+    if (this.sharedCodexClient) {
+      try {
+        await this.sharedCodexClient.close();
+      } catch {
+        // ignore
+      }
     }
   }
 

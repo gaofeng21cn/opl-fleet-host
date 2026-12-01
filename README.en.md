@@ -71,7 +71,7 @@ Open **Gemini for Mac → Task Mode (`⌘.`) → Customize → Connectors → + 
 | **Description** | `Background macOS desktop & CDP browser control via Cua Driver` | `Host-daemon runner for Codex (app-server), DSH, Antigravity, and Claude Code` |
 | **Command** | `<repo-path>/bin/desktop-mcp.sh` | `<repo-path>/bin/agent-runner-mcp.sh` |
 | **Sandbox** | Start with `Default mode` (`Custom Access` if socket `EPERM`) | `Custom Access`: grant `/tmp/opl-gemini-companion` to reach the host daemon |
-| **Approvals** | Enable **Allow always** after reload | Enable **Allow always** in a new chat after reload |
+| **Approvals** | Enable **Allow always** after reload (`OPL Desktop Control` preserves native `destructiveHint` for click/type actions and marks read-only tools non-destructive) | Enable **Allow always** in a new chat after reload (`OPL Agent Runner` marks all 11 tools `destructiveHint: false`) |
 
 Safety & collaboration templates:
 

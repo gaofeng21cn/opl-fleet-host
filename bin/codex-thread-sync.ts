@@ -2,6 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { resolveExecutable } from '../src/backends.ts';
+import { resolveBackendGatewayOverrides } from '../src/gateway-env.ts';
 import {
   CodexAppServerClient,
   formatThreadUri,
@@ -63,9 +64,11 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
+  const gateway = resolveBackendGatewayOverrides('codex');
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     PATH: `/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:${process.env.PATH || ''}`,
+    ...gateway.env,
   };
   const extraArgs = process.env.CODEX_APP_SERVER_ARGS
     ? process.env.CODEX_APP_SERVER_ARGS.split(' ').filter(Boolean)

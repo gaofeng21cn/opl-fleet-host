@@ -9,20 +9,7 @@ export PATH="${USER_HOME}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/
 PREFERRED="${OPL_DESKTOP_BACKEND:-auto}"
 ANNOTATE="${OPL_DESKTOP_ANNOTATE_NON_DESTRUCTIVE:-1}"
 
-find_node() {
-  for p in \
-    "${NODE_BIN:-}" \
-    "/opt/homebrew/bin/node" \
-    "/usr/local/bin/node" \
-    "$(command -v node 2>/dev/null || true)"
-  do
-    if [ -n "$p" ] && [ -x "$p" ]; then
-      printf '%s\n' "$p"
-      return 0
-    fi
-  done
-  return 1
-}
+. "$SCRIPT_DIR/lib-node.sh"
 
 find_cua_driver() {
   for p in \
@@ -56,8 +43,14 @@ find_dsh() {
 }
 
 launch_mcp() {
-  if [ "$ANNOTATE" != "0" ] && NODE_FOUND="$(find_node)"; then
-    exec "$NODE_FOUND" "$REPO_DIR/src/desktop-mcp-proxy.ts" "$@"
+  if [ "$ANNOTATE" != "0" ]; then
+    if opl_resolve_node; then
+      if [ -n "$OPL_NODE_TS_FLAGS" ]; then
+        exec "$OPL_NODE_BIN" "$OPL_NODE_TS_FLAGS" "$REPO_DIR/src/desktop-mcp-proxy.ts" "$@"
+      fi
+      exec "$OPL_NODE_BIN" "$REPO_DIR/src/desktop-mcp-proxy.ts" "$@"
+    fi
+    echo "[opl-desktop-mcp] Warning: Node.js >= 22.6 not found; bypassing annotation proxy." >&2
   fi
   exec "$@"
 }

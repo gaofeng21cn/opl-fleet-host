@@ -6,6 +6,17 @@ import { getDaemonPaths } from './agent-daemon.ts';
 import type { DaemonMeta, DaemonPaths, DaemonRpcResponse } from './agent-daemon.ts';
 
 const DEFAULT_TIMEOUT_MS = 60_000;
+const RETRYABLE_SOCKET_ERROR_CODES = new Set([
+  'EPERM',
+  'EACCES',
+  'ENOENT',
+  'ECONNREFUSED',
+  'ENOTSOCK',
+]);
+
+interface SocketTransportError extends Error {
+  retryableConnectError?: boolean;
+}
 
 export interface DaemonRequestOptions {
   stateRoot?: string;
@@ -62,6 +73,8 @@ function sendViaUnixSocket(
   return new Promise((resolve, reject) => {
     const conn = net.createConnection({ path: socketPath });
     let settled = false;
+    let connected = false;
+    let payloadWritten = false;
     let buf = '';
 
     const finish = (err: Error | null, value?: DaemonRpcResponse) => {
@@ -82,8 +95,16 @@ function sendViaUnixSocket(
     }, timeoutMs);
 
     conn.setEncoding('utf8');
-    conn.once('error', (err) => finish(err));
+    conn.once('error', (err) => {
+      const sockErr = err as NodeJS.ErrnoException & SocketTransportError;
+      const code = sockErr?.code || '';
+      sockErr.retryableConnectError =
+        !payloadWritten && !connected && RETRYABLE_SOCKET_ERROR_CODES.has(code);
+      finish(sockErr);
+    });
     conn.once('connect', () => {
+      connected = true;
+      payloadWritten = true;
       conn.write(`${JSON.stringify(payload)}\n`);
     });
     conn.on('data', (chunk: string) => {
@@ -194,7 +215,12 @@ export async function requestDaemon(
       return { response, transport: 'unix_socket', daemonPid: ctx.meta.pid };
     } catch (err) {
       lastError = err instanceof Error ? err : new Error(String(err));
-      // Fall through to file IPC when socket is blocked by sandbox (EPERM/EACCES) or unavailable
+      const retryable = Boolean((err as SocketTransportError)?.retryableConnectError);
+      // Only fall through to file IPC when Unix socket itself was blocked/unreachable before sending.
+      // Never replay already-sent requests on timeout/disconnect to prevent duplicate job execution.
+      if (!retryable) {
+        return { unavailable: true, error: lastError.message };
+      }
     }
   }
 

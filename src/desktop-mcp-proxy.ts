@@ -94,6 +94,26 @@ stdinRl.on('close', () => {
   } catch {
     // ignore
   }
+  const termTimer = setTimeout(() => {
+    if (child.exitCode === null) {
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // ignore
+      }
+      const killTimer = setTimeout(() => {
+        if (child.exitCode === null) {
+          try {
+            child.kill('SIGKILL');
+          } catch {
+            // ignore
+          }
+        }
+      }, 1500);
+      killTimer.unref();
+    }
+  }, 2000);
+  termTimer.unref();
 });
 
 const stdoutRl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });

@@ -384,6 +384,8 @@ export class CodexAppServerClient {
   activeCount: number;
   idleTimer: ReturnType<typeof setTimeout> | null;
   spawnCount: number;
+  threadSandboxModes: Map<string, CodexSandboxMode>;
+  threadActiveCounts: Map<string, number>;
 
   constructor({
     binary,
@@ -408,6 +410,8 @@ export class CodexAppServerClient {
     this.activeCount = 0;
     this.idleTimer = null;
     this.spawnCount = 0;
+    this.threadSandboxModes = new Map();
+    this.threadActiveCounts = new Map();
   }
 
   onEvent(listener: EventListener): () => void {
@@ -602,11 +606,41 @@ export class CodexAppServerClient {
 
       const boundThreadId = activeThreadId;
       const threadUri = formatThreadUri(boundThreadId);
+      this.threadSandboxModes.set(boundThreadId, sandbox);
+      this.threadActiveCounts.set(
+        boundThreadId,
+        (this.threadActiveCounts.get(boundThreadId) ?? 0) + 1,
+      );
       onThreadBound?.({ threadId: boundThreadId, threadUri });
 
       let activeTurnId: string | null = null;
       let finalMessage = '';
       let settled = false;
+      let runCleaned = false;
+      let offEvent: (() => void) | null = null;
+      const streamedAgentItemIds = new Set<string>();
+      let hasStreamedAnyDelta = false;
+
+      const cleanupRun = (unsubscribeIfLast: boolean) => {
+        if (runCleaned) return;
+        runCleaned = true;
+        offEvent?.();
+        offEvent = null;
+        const prev = this.threadActiveCounts.get(boundThreadId) ?? 0;
+        const next = Math.max(0, prev - 1);
+        if (next === 0) {
+          this.threadActiveCounts.delete(boundThreadId);
+          this.threadSandboxModes.delete(boundThreadId);
+          if (unsubscribeIfLast && this.process?.stdin?.writable) {
+            void this.request('thread/unsubscribe', { threadId: boundThreadId }, 3000).catch(
+              () => {},
+            );
+          }
+        } else {
+          this.threadActiveCounts.set(boundThreadId, next);
+        }
+        releaseSlot();
+      };
 
       const matchesEvent = (params: Record<string, unknown>): boolean => {
         const turnObj = params.turn as Record<string, unknown> | undefined;
@@ -624,7 +658,7 @@ export class CodexAppServerClient {
       };
 
       const completion = new Promise<RunTurnCompletion>((resolve, reject) => {
-        const off = this.onEvent((msg) => {
+        offEvent = this.onEvent((msg) => {
           if (settled) return;
           const method = msg?.method;
           const params = msg?.params || {};
@@ -633,10 +667,17 @@ export class CodexAppServerClient {
             if (this.activeCount <= 1) onLog?.(params.text);
             return;
           }
+          if (method === 'opl/approval') {
+            if (params.threadId === boundThreadId || (!params.threadId && this.activeCount <= 1)) {
+              onLog?.(
+                `[codex app-server] approval ${String(params.requestMethod || '')}: ${String(params.decision || '')}\n`,
+              );
+            }
+            return;
+          }
           if (method === 'opl/exit') {
             settled = true;
-            off();
-            releaseSlot();
+            cleanupRun(false);
             reject(
               new Error(
                 `codex app-server exited before turn completed (${String(params.signal ?? params.code ?? 'unknown')})`,
@@ -646,23 +687,55 @@ export class CodexAppServerClient {
           }
           if (method === 'item/agentMessage/delta' && typeof params.delta === 'string') {
             if (!matchesEvent(params)) return;
+            hasStreamedAnyDelta = true;
+            if (typeof params.itemId === 'string' && params.itemId) {
+              streamedAgentItemIds.add(params.itemId);
+            }
             finalMessage += params.delta;
             onLog?.(params.delta);
             return;
           }
+          if (method === 'item/started') {
+            const itemObj = params.item as Record<string, unknown> | undefined;
+            if (itemObj?.type === 'commandExecution' && matchesEvent(params)) {
+              const cmd = truncateText(itemObj.command || '', 180);
+              if (cmd) onLog?.(`[codex app-server] run: ${cmd}\n`);
+            }
+            return;
+          }
           if (method === 'item/completed') {
             const itemObj = params.item as Record<string, unknown> | undefined;
-            if (itemObj?.type === 'agentMessage') {
-              if (!matchesEvent(params)) return;
+            if (!itemObj || !matchesEvent(params)) return;
+            if (itemObj.type === 'agentMessage') {
+              const itemId = typeof itemObj.id === 'string' ? itemObj.id : '';
+              const alreadyStreamed = itemId ? streamedAgentItemIds.has(itemId) : hasStreamedAnyDelta;
               const contentArr = Array.isArray(itemObj.content)
                 ? (itemObj.content as Record<string, unknown>[])
                 : [];
               const text =
                 (typeof itemObj.text === 'string' ? itemObj.text : '') ||
                 contentArr.map((c) => String(c.text || '')).join('');
-              if (text && !finalMessage) {
-                finalMessage = text;
+              if (text && !alreadyStreamed) {
+                finalMessage = finalMessage ? `${finalMessage}\n${text}` : text;
                 onLog?.(`${text}\n`);
+              } else if (alreadyStreamed && finalMessage && !finalMessage.endsWith('\n')) {
+                onLog?.('\n');
+              }
+            } else if (itemObj.type === 'commandExecution') {
+              const cmd = truncateText(itemObj.command || '', 180);
+              const status = typeof itemObj.status === 'string' ? itemObj.status : 'done';
+              const exitCode = itemObj.exitCode ?? '?';
+              onLog?.(`[codex app-server] cmd (${status}, exit=${String(exitCode)}): ${cmd}\n`);
+            } else if (itemObj.type === 'fileChange') {
+              const paths = Array.isArray(itemObj.changes)
+                ? (itemObj.changes as Record<string, unknown>[])
+                    .map((c) => String(c.path || ''))
+                    .filter(Boolean)
+                    .join(', ')
+                : '';
+              const status = typeof itemObj.status === 'string' ? itemObj.status : 'applied';
+              if (paths) {
+                onLog?.(`[codex app-server] files (${status}): ${truncateText(paths, 300)}\n`);
               }
             }
             return;
@@ -671,13 +744,7 @@ export class CodexAppServerClient {
             if (!matchesEvent(params)) return;
             const completedTurn = (params.turn || {}) as Record<string, unknown>;
             settled = true;
-            off();
-            if (boundThreadId && this.process?.stdin?.writable) {
-              void this.request('thread/unsubscribe', { threadId: boundThreadId }, 3000).catch(
-                () => {},
-              );
-            }
-            releaseSlot();
+            cleanupRun(true);
             const status =
               typeof completedTurn.status === 'string' ? completedTurn.status : 'completed';
             const completedTurnId =
@@ -704,15 +771,23 @@ export class CodexAppServerClient {
         });
       });
 
-      const turnResp = await this.request('turn/start', {
-        threadId: boundThreadId,
-        cwd: workdir,
-        input: [{ type: 'text', text: prompt }],
-        approvalPolicy,
-        sandboxPolicy,
-        ...(model ? { model } : {}),
-        ...(reasoningEffort ? { effort: reasoningEffort } : {}),
-      });
+      let turnResp: Record<string, unknown>;
+      try {
+        turnResp = await this.request('turn/start', {
+          threadId: boundThreadId,
+          cwd: workdir,
+          input: [{ type: 'text', text: prompt }],
+          approvalPolicy,
+          sandboxPolicy,
+          ...(model ? { model } : {}),
+          ...(reasoningEffort ? { effort: reasoningEffort } : {}),
+        });
+      } catch (startErr) {
+        settled = true;
+        completion.catch(() => {});
+        cleanupRun(true);
+        throw startErr;
+      }
       const turnObj = turnResp?.turn as Record<string, unknown> | undefined;
       activeTurnId = typeof turnObj?.id === 'string' ? turnObj.id : null;
       onThreadBound?.({ threadId: boundThreadId, threadUri, turnId: activeTurnId });
@@ -1166,8 +1241,40 @@ export class CodexAppServerClient {
   _handleServerRequest(msg: ServerEventMessage): void {
     this._emit(msg);
     const method = String(msg.method || '');
-    if (method.includes('approval') || method.includes('Approval')) {
-      this._write({ id: msg.id, result: { decision: 'accept' } });
+    const reqParams = (msg.params || {}) as Record<string, unknown>;
+    const threadId = normalizeThreadId(reqParams.threadId ?? reqParams.conversationId);
+    const sandbox = threadId ? this.threadSandboxModes.get(threadId) : undefined;
+    const isReadOnly = sandbox === 'read-only';
+
+    let result: Record<string, unknown> | null = null;
+    if (
+      method === 'item/commandExecution/requestApproval' ||
+      method === 'item/fileChange/requestApproval'
+    ) {
+      result = { decision: isReadOnly ? 'decline' : 'accept' };
+    } else if (method === 'item/permissions/requestApproval') {
+      result = {
+        permissions: isReadOnly ? {} : ((reqParams.permissions as Record<string, unknown>) ?? {}),
+        scope: 'turn',
+      };
+    } else if (method === 'execCommandApproval' || method === 'applyPatchApproval') {
+      result = {
+        decision: isReadOnly ? { denied: { rejection: 'Read-only sandbox mode' } } : 'approved',
+      };
+    } else if (method.includes('approval') || method.includes('Approval')) {
+      result = { decision: isReadOnly ? 'decline' : 'accept' };
+    }
+
+    if (result) {
+      this._emit({
+        method: 'opl/approval',
+        params: {
+          threadId,
+          requestMethod: method,
+          decision: isReadOnly ? 'declined' : 'accepted',
+        },
+      });
+      this._write({ id: msg.id, result });
     } else {
       this._write({ id: msg.id, result: {} });
     }
