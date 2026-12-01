@@ -1,7 +1,20 @@
 import readline from 'node:readline';
-import { requestDaemon } from './daemon-client.mjs';
-import { JobManager } from './job-store.mjs';
-import { executeRunnerTool } from './runner-core.mjs';
+import { requestDaemon } from './daemon-client.ts';
+import { JobManager } from './job-store.ts';
+import { executeRunnerTool } from './runner-core.ts';
+import type { RunnerToolArgs } from './runner-core.ts';
+
+interface JsonRpcRequest {
+  jsonrpc?: string;
+  id?: string | number | null;
+  method?: string;
+  params?: Record<string, unknown>;
+}
+
+interface McpToolResult {
+  content: Array<{ type: 'text'; text: string }>;
+  isError?: boolean;
+}
 
 const SERVER_INFO = {
   name: 'opl-agent-runner',
@@ -9,9 +22,9 @@ const SERVER_INFO = {
 };
 
 const SUPPORTED_PROTOCOL_VERSION = '2024-11-05';
-let localJobManager = null;
+let localJobManager: JobManager | null = null;
 
-function getLocalJobManager() {
+function getLocalJobManager(): JobManager {
   if (!localJobManager) {
     localJobManager = new JobManager();
   }
@@ -447,19 +460,19 @@ const TOOLS = [
   },
 ];
 
-function sendMessage(payload) {
+function sendMessage(payload: Record<string, unknown>): void {
   process.stdout.write(`${JSON.stringify(payload)}\n`);
 }
 
-function sendResult(id, result) {
+function sendResult(id: string | number, result: unknown): void {
   sendMessage({ jsonrpc: '2.0', id, result });
 }
 
-function sendError(id, code, message) {
+function sendError(id: string | number, code: number, message: string): void {
   sendMessage({ jsonrpc: '2.0', id, error: { code, message } });
 }
 
-function toolTextResult(data, isError = false) {
+function toolTextResult(data: unknown, isError = false): McpToolResult {
   return {
     content: [
       {
@@ -471,7 +484,7 @@ function toolTextResult(data, isError = false) {
   };
 }
 
-async function handleToolCall(name, args = {}) {
+async function handleToolCall(name: string, args: RunnerToolArgs = {}): Promise<McpToolResult> {
   const daemonMode = (process.env.OPL_DAEMON_MODE || 'auto').toLowerCase();
 
   if (daemonMode !== 'off') {
@@ -483,7 +496,7 @@ async function handleToolCall(name, args = {}) {
       const data = remote.response.result;
       if (name === 'list_backends' && data && typeof data === 'object') {
         return toolTextResult({
-          ...data,
+          ...(data as Record<string, unknown>),
           execution_mode: 'daemon',
           daemon_transport: remote.transport,
           daemon_pid: remote.daemonPid,
@@ -493,7 +506,7 @@ async function handleToolCall(name, args = {}) {
     }
     if (daemonMode === 'required') {
       throw new Error(
-        `opl-agent-daemon is not reachable (${remote?.error || 'no active daemon'}). Start it outside the sandbox with "npm run daemon:install" or "npm run start:daemon".`,
+        `opl-agent-daemon is not reachable (${remote?.unavailable ? remote.error : 'no active daemon'}). Start it outside the sandbox with "npm run daemon:install" or "npm run start:daemon".`,
       );
     }
   }
@@ -501,7 +514,7 @@ async function handleToolCall(name, args = {}) {
   const data = await executeRunnerTool(getLocalJobManager(), name, args);
   if (name === 'list_backends' && data && typeof data === 'object') {
     return toolTextResult({
-      ...data,
+      ...(data as Record<string, unknown>),
       execution_mode: 'local_in_process',
       daemon_transport: null,
       daemon_pid: null,
@@ -510,7 +523,7 @@ async function handleToolCall(name, args = {}) {
   return toolTextResult(data);
 }
 
-async function handleRequest(msg) {
+async function handleRequest(msg: JsonRpcRequest): Promise<void> {
   if (!msg || typeof msg !== 'object') return;
   const { id, method, params } = msg;
 
@@ -522,7 +535,9 @@ async function handleRequest(msg) {
   try {
     switch (method) {
       case 'initialize': {
-        const clientVersion = params?.protocolVersion || SUPPORTED_PROTOCOL_VERSION;
+        const clientVersion =
+          (typeof params?.protocolVersion === 'string' ? params.protocolVersion : null) ||
+          SUPPORTED_PROTOCOL_VERSION;
         sendResult(id, {
           protocolVersion: clientVersion,
           capabilities: {
@@ -539,21 +554,23 @@ async function handleRequest(msg) {
         sendResult(id, { tools: TOOLS });
         break;
       case 'tools/call': {
-        const toolName = params?.name;
-        const toolArgs = params?.arguments || {};
+        const toolName = String(params?.name || '');
+        const toolArgs = (params?.arguments || {}) as RunnerToolArgs;
         try {
           const result = await handleToolCall(toolName, toolArgs);
           sendResult(id, result);
         } catch (err) {
-          sendResult(id, toolTextResult({ error: err.message }, true));
+          const message = err instanceof Error ? err.message : String(err);
+          sendResult(id, toolTextResult({ error: message }, true));
         }
         break;
       }
       default:
-        sendError(id, -32601, `Method not found: ${method}`);
+        sendError(id, -32601, `Method not found: ${String(method)}`);
     }
   } catch (err) {
-    sendError(id, -32603, err.message || 'Internal error');
+    const message = err instanceof Error ? err.message : String(err);
+    sendError(id, -32603, message || 'Internal error');
   }
 }
 
@@ -566,9 +583,10 @@ rl.on('line', (line) => {
   const trimmed = line.trim();
   if (!trimmed) return;
   try {
-    const msg = JSON.parse(trimmed);
+    const msg = JSON.parse(trimmed) as JsonRpcRequest;
     void handleRequest(msg);
   } catch (err) {
-    process.stderr.write(`[opl-agent-runner] Invalid JSON line: ${err.message}\n`);
+    const message = err instanceof Error ? err.message : String(err);
+    process.stderr.write(`[opl-agent-runner] Invalid JSON line: ${message}\n`);
   }
 });

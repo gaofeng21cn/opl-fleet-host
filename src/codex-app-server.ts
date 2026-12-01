@@ -1,8 +1,143 @@
 import { spawn } from 'node:child_process';
+import type { ChildProcessByStdio } from 'node:child_process';
+import type { Readable, Writable } from 'node:stream';
 
 const THREAD_URI_PREFIX = 'codex://threads/';
 
-export function normalizeThreadId(input) {
+export type CodexSandboxMode = 'read-only' | 'workspace-write' | 'danger-full-access' | string;
+
+export interface CodexAppServerClientOptions {
+  binary: string;
+  args?: string[];
+  cwd: string;
+  env?: NodeJS.ProcessEnv;
+  requestTimeoutMs?: number;
+  idleTimeoutMs?: number;
+}
+
+export interface CodexClientStats {
+  running: boolean;
+  pid: number | null;
+  active_turns: number;
+  spawn_count: number;
+}
+
+export interface CodexThreadSummary {
+  thread_id: string | null;
+  thread_uri: string | null;
+  name: string | null;
+  preview: string;
+  cwd: string | null;
+  status: string;
+  active_flags: string[];
+  model: string | null;
+  reasoning_effort: string | null;
+  source: string | null;
+  ephemeral: boolean;
+  git_branch: string | null;
+  forked_from_id: string | null;
+  parent_thread_id: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+  loaded?: boolean;
+}
+
+export interface CodexTurnSummary {
+  turn_id: string | null;
+  status: string | null;
+  started_at: string | null;
+  completed_at: string | null;
+  duration_ms: number | null;
+  error: string | null;
+  items: Record<string, unknown>[];
+}
+
+export interface RunTurnOptions {
+  workdir: string;
+  prompt: string;
+  threadId?: string | null;
+  model?: string;
+  reasoningEffort?: string;
+  sandbox?: CodexSandboxMode;
+  onLog?: (chunk: string) => void;
+  onThreadBound?: (bound: {
+    threadId: string;
+    threadUri: string | null;
+    turnId?: string | null;
+  }) => void;
+}
+
+export interface RunTurnCompletion {
+  threadId: string;
+  threadUri: string | null;
+  turnId: string | null;
+  status: string;
+  finalMessage: string;
+}
+
+export interface RunTurnHandle {
+  threadId: string;
+  threadUri: string | null;
+  turnId: string | null;
+  completion: Promise<RunTurnCompletion>;
+  interrupt: () => Promise<void>;
+}
+
+export interface ListThreadsOptions {
+  cwd?: string;
+  limit?: number;
+  cursor?: string;
+  archived?: boolean;
+  searchTerm?: string;
+  sortKey?: string;
+  sortDirection?: string;
+  sourceKinds?: string[];
+  includeLoaded?: boolean;
+}
+
+export interface ReadThreadOptions {
+  includeTurns?: boolean;
+  maxTurns?: number;
+  maxCharsPerItem?: number;
+}
+
+export interface SteerThreadOptions {
+  prompt?: string;
+  expectedTurnId?: string | null;
+}
+
+export interface InterruptThreadOptions {
+  turnId?: string | null;
+}
+
+export interface ManageThreadOptions {
+  name?: string;
+  cwd?: string;
+  model?: string;
+  sandbox?: string;
+  lastTurnId?: string;
+  beforeTurnId?: string;
+}
+
+interface PendingRpc {
+  method: string;
+  resolve: (value: Record<string, unknown>) => void;
+  reject: (err: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+interface ServerEventMessage {
+  id?: string | number;
+  method?: string;
+  params?: Record<string, unknown>;
+  result?: Record<string, unknown>;
+  error?: { code?: number; message?: string };
+}
+
+type EventListener = (msg: ServerEventMessage) => void;
+type AppServerProcess = ChildProcessByStdio<Writable, Readable, Readable>;
+
+export function normalizeThreadId(input: unknown): string | null {
   if (!input || typeof input !== 'string') return null;
   const trimmed = input.trim();
   if (!trimmed) return null;
@@ -13,17 +148,20 @@ export function normalizeThreadId(input) {
   return trimmed;
 }
 
-export function formatThreadUri(threadId) {
+export function formatThreadUri(threadId: unknown): string | null {
   const normalized = normalizeThreadId(threadId);
   return normalized ? `${THREAD_URI_PREFIX}${normalized}` : null;
 }
 
-function mapApprovalPolicy(sandbox) {
+function mapApprovalPolicy(sandbox: CodexSandboxMode | undefined): string {
   if (sandbox === 'danger-full-access') return 'never';
   return 'on-request';
 }
 
-function mapSandboxPolicy(sandbox, cwd) {
+function mapSandboxPolicy(
+  sandbox: CodexSandboxMode | undefined,
+  cwd: string,
+): Record<string, unknown> {
   if (sandbox === 'read-only') {
     return { type: 'readOnly' };
   }
@@ -37,45 +175,61 @@ function mapSandboxPolicy(sandbox, cwd) {
   };
 }
 
-function truncateText(text, maxChars = 2000) {
+function truncateText(text: unknown, maxChars = 2000): string {
   if (typeof text !== 'string') return '';
   const limit = Math.max(100, Number(maxChars) || 2000);
   if (text.length <= limit) return text;
   return `${text.slice(0, limit)}… [truncated ${text.length - limit} chars]`;
 }
 
-function formatUnixSec(ts) {
-  if (!Number.isFinite(ts) || ts <= 0) return null;
+function formatUnixSec(ts: unknown): string | null {
+  if (typeof ts !== 'number' || !Number.isFinite(ts) || ts <= 0) return null;
   return new Date(ts * 1000).toISOString();
 }
 
-function summarizeThread(thread, loadedIds = null) {
+function summarizeThread(
+  thread: Record<string, unknown> | null | undefined,
+  loadedIds: Set<string> | null = null,
+): CodexThreadSummary | null {
   if (!thread || typeof thread !== 'object') return null;
-  const id = thread.id || null;
-  const statusObj = thread.status && typeof thread.status === 'object' ? thread.status : null;
-  const statusType = statusObj?.type || (typeof thread.status === 'string' ? thread.status : 'unknown');
+  const id = typeof thread.id === 'string' ? thread.id : null;
+  const statusObj =
+    thread.status && typeof thread.status === 'object'
+      ? (thread.status as Record<string, unknown>)
+      : null;
+  const statusType =
+    (typeof statusObj?.type === 'string' ? statusObj.type : null) ||
+    (typeof thread.status === 'string' ? thread.status : 'unknown');
   const source =
     typeof thread.source === 'string'
       ? thread.source
       : thread.source && typeof thread.source === 'object'
-        ? Object.keys(thread.source)[0]
+        ? (Object.keys(thread.source as Record<string, unknown>)[0] ?? null)
         : null;
+  const gitInfo =
+    thread.gitInfo && typeof thread.gitInfo === 'object'
+      ? (thread.gitInfo as Record<string, unknown>)
+      : null;
 
-  const summary = {
+  const summary: CodexThreadSummary = {
     thread_id: id,
     thread_uri: formatThreadUri(id),
-    name: thread.name ?? null,
+    name: typeof thread.name === 'string' ? thread.name : null,
     preview: truncateText(thread.preview || '', 240),
-    cwd: thread.cwd ?? null,
+    cwd: typeof thread.cwd === 'string' ? thread.cwd : null,
     status: statusType,
-    active_flags: Array.isArray(statusObj?.activeFlags) ? statusObj.activeFlags : [],
-    model: thread.model ?? null,
-    reasoning_effort: thread.reasoningEffort ?? null,
+    active_flags: Array.isArray(statusObj?.activeFlags)
+      ? (statusObj.activeFlags as string[])
+      : [],
+    model: typeof thread.model === 'string' ? thread.model : null,
+    reasoning_effort:
+      typeof thread.reasoningEffort === 'string' ? thread.reasoningEffort : null,
     source,
     ephemeral: Boolean(thread.ephemeral),
-    git_branch: thread.gitInfo?.branch ?? null,
-    forked_from_id: thread.forkedFromId ?? null,
-    parent_thread_id: thread.parentThreadId ?? null,
+    git_branch: typeof gitInfo?.branch === 'string' ? gitInfo.branch : null,
+    forked_from_id: typeof thread.forkedFromId === 'string' ? thread.forkedFromId : null,
+    parent_thread_id:
+      typeof thread.parentThreadId === 'string' ? thread.parentThreadId : null,
     created_at: formatUnixSec(thread.createdAt),
     updated_at: formatUnixSec(thread.updatedAt),
   };
@@ -85,23 +239,32 @@ function summarizeThread(thread, loadedIds = null) {
   return summary;
 }
 
-function extractUserInputText(content) {
+function extractUserInputText(content: unknown): string {
   if (!Array.isArray(content)) return '';
   return content
-    .map((part) => {
-      if (!part || typeof part !== 'object') return '';
-      if (part.type === 'text') return part.text || '';
-      if (part.type === 'mention' || part.type === 'skill') return `[${part.type}:${part.name || part.path || ''}]`;
-      if (part.type === 'image' || part.type === 'localImage') return `[${part.type}:${part.path || part.url || ''}]`;
-      return `[${part.type}]`;
+    .map((rawPart) => {
+      if (!rawPart || typeof rawPart !== 'object') return '';
+      const part = rawPart as Record<string, unknown>;
+      if (part.type === 'text') return String(part.text || '');
+      if (part.type === 'mention' || part.type === 'skill') {
+        return `[${String(part.type)}:${String(part.name || part.path || '')}]`;
+      }
+      if (part.type === 'image' || part.type === 'localImage') {
+        return `[${String(part.type)}:${String(part.path || part.url || '')}]`;
+      }
+      return `[${String(part.type)}]`;
     })
     .filter(Boolean)
     .join('\n');
 }
 
-function summarizeItem(item, maxChars = 2000) {
-  if (!item || typeof item !== 'object') return null;
-  const type = item.type || 'unknown';
+function summarizeItem(
+  rawItem: unknown,
+  maxChars = 2000,
+): Record<string, unknown> | null {
+  if (!rawItem || typeof rawItem !== 'object') return null;
+  const item = rawItem as Record<string, unknown>;
+  const type = typeof item.type === 'string' ? item.type : 'unknown';
   switch (type) {
     case 'userMessage':
       return {
@@ -130,30 +293,41 @@ function summarizeItem(item, maxChars = 2000) {
         cwd: item.cwd ?? null,
         status: item.status ?? null,
         exit_code: item.exitCode ?? null,
-        output: item.aggregatedOutput ? truncateText(item.aggregatedOutput, Math.min(maxChars, 1200)) : null,
+        output: item.aggregatedOutput
+          ? truncateText(item.aggregatedOutput, Math.min(maxChars, 1200))
+          : null,
       };
     case 'fileChange':
       return {
         id: item.id ?? null,
         type,
         status: item.status ?? null,
-        paths: Array.isArray(item.changes) ? item.changes.map((c) => c.path).filter(Boolean) : [],
+        paths: Array.isArray(item.changes)
+          ? (item.changes as Record<string, unknown>[])
+              .map((c) => c.path)
+              .filter(Boolean)
+          : [],
       };
-    case 'mcpToolCall':
+    case 'mcpToolCall': {
+      const errObj =
+        item.error && typeof item.error === 'object'
+          ? (item.error as Record<string, unknown>)
+          : null;
       return {
         id: item.id ?? null,
         type,
         server: item.server ?? null,
         tool: item.tool ?? null,
         status: item.status ?? null,
-        error: item.error?.message ?? null,
+        error: errObj?.message ?? null,
       };
+    }
     case 'reasoning':
       return {
         id: item.id ?? null,
         type,
         summary: Array.isArray(item.summary)
-          ? truncateText(item.summary.join(' '), Math.min(maxChars, 800))
+          ? truncateText((item.summary as string[]).join(' '), Math.min(maxChars, 800))
           : null,
       };
     default:
@@ -164,29 +338,53 @@ function summarizeItem(item, maxChars = 2000) {
   }
 }
 
-function summarizeTurn(turn, maxChars = 2000) {
-  if (!turn || typeof turn !== 'object') return null;
+function summarizeTurn(rawTurn: unknown, maxChars = 2000): CodexTurnSummary | null {
+  if (!rawTurn || typeof rawTurn !== 'object') return null;
+  const turn = rawTurn as Record<string, unknown>;
   const rawItems = Array.isArray(turn.items) ? turn.items : [];
+  const errObj =
+    turn.error && typeof turn.error === 'object'
+      ? (turn.error as Record<string, unknown>)
+      : null;
   return {
-    turn_id: turn.id ?? null,
-    status: turn.status ?? null,
+    turn_id: typeof turn.id === 'string' ? turn.id : null,
+    status: typeof turn.status === 'string' ? turn.status : null,
     started_at: formatUnixSec(turn.startedAt),
     completed_at: formatUnixSec(turn.completedAt),
-    duration_ms: turn.durationMs ?? null,
-    error: turn.error?.message ?? null,
-    items: rawItems.map((it) => summarizeItem(it, maxChars)).filter(Boolean),
+    duration_ms: typeof turn.durationMs === 'number' ? turn.durationMs : null,
+    error: typeof errObj?.message === 'string' ? errObj.message : null,
+    items: rawItems
+      .map((it) => summarizeItem(it, maxChars))
+      .filter((it): it is Record<string, unknown> => it !== null),
   };
 }
 
-function findActiveTurn(turns) {
+function findActiveTurn(turns: unknown): Record<string, unknown> | null {
   if (!Array.isArray(turns)) return null;
   for (let i = turns.length - 1; i >= 0; i -= 1) {
-    if (turns[i]?.status === 'inProgress') return turns[i];
+    const turn = turns[i] as Record<string, unknown> | undefined;
+    if (turn?.status === 'inProgress') return turn;
   }
   return null;
 }
 
 export class CodexAppServerClient {
+  binary: string;
+  args: string[];
+  cwd: string;
+  env: NodeJS.ProcessEnv;
+  requestTimeoutMs: number;
+  idleTimeoutMs: number;
+  process: AppServerProcess | null;
+  startPromise: Promise<void> | null;
+  nextId: number;
+  pending: Map<number, PendingRpc>;
+  stderrTail: string;
+  eventListeners: Set<EventListener>;
+  activeCount: number;
+  idleTimer: ReturnType<typeof setTimeout> | null;
+  spawnCount: number;
+
   constructor({
     binary,
     args = ['app-server'],
@@ -194,7 +392,7 @@ export class CodexAppServerClient {
     env,
     requestTimeoutMs = 45_000,
     idleTimeoutMs = 120_000,
-  } = {}) {
+  }: CodexAppServerClientOptions) {
     this.binary = binary;
     this.args = args;
     this.cwd = cwd;
@@ -212,12 +410,14 @@ export class CodexAppServerClient {
     this.spawnCount = 0;
   }
 
-  onEvent(listener) {
+  onEvent(listener: EventListener): () => void {
     this.eventListeners.add(listener);
-    return () => this.eventListeners.delete(listener);
+    return () => {
+      this.eventListeners.delete(listener);
+    };
   }
 
-  getStats() {
+  getStats(): CodexClientStats {
     return {
       running: Boolean(this.process && this.process.exitCode === null),
       pid: this.process?.pid ?? null,
@@ -226,14 +426,14 @@ export class CodexAppServerClient {
     };
   }
 
-  _clearIdleTimer() {
+  _clearIdleTimer(): void {
     if (this.idleTimer) {
       clearTimeout(this.idleTimer);
       this.idleTimer = null;
     }
   }
 
-  _scheduleIdleReap() {
+  _scheduleIdleReap(): void {
     this._clearIdleTimer();
     if (this.idleTimeoutMs <= 0 || this.activeCount > 0 || !this.process) return;
     this.idleTimer = setTimeout(() => {
@@ -245,7 +445,7 @@ export class CodexAppServerClient {
     this.idleTimer.unref();
   }
 
-  async start() {
+  async start(): Promise<void> {
     this._clearIdleTimer();
     if (this.process && this.process.exitCode === null && !this.startPromise) {
       return;
@@ -261,7 +461,7 @@ export class CodexAppServerClient {
     }
   }
 
-  async _spawnAndInitialize() {
+  async _spawnAndInitialize(): Promise<void> {
     const child = spawn(this.binary, this.args, {
       cwd: this.cwd,
       env: this.env,
@@ -273,16 +473,16 @@ export class CodexAppServerClient {
     this.stderrTail = '';
 
     child.stderr.setEncoding('utf8');
-    child.stderr.on('data', (chunk) => {
+    child.stderr.on('data', (chunk: string) => {
       this.stderrTail = `${this.stderrTail}${chunk}`.slice(-8000);
       this._emit({ method: 'opl/stderr', params: { text: chunk } });
     });
 
     child.stdout.setEncoding('utf8');
     let buffered = '';
-    child.stdout.on('data', (chunk) => {
+    child.stdout.on('data', (chunk: string) => {
       buffered += chunk;
-      let idx;
+      let idx: number;
       while ((idx = buffered.indexOf('\n')) !== -1) {
         const line = buffered.slice(0, idx);
         buffered = buffered.slice(idx + 1);
@@ -326,7 +526,11 @@ export class CodexAppServerClient {
     this.notify('initialized');
   }
 
-  request(method, params = {}, timeoutMs = this.requestTimeoutMs) {
+  request(
+    method: string,
+    params: Record<string, unknown> = {},
+    timeoutMs: number = this.requestTimeoutMs,
+  ): Promise<Record<string, unknown>> {
     if (!this.process?.stdin?.writable) {
       return Promise.reject(new Error('codex app-server stdin is unavailable'));
     }
@@ -341,7 +545,7 @@ export class CodexAppServerClient {
     });
   }
 
-  notify(method, params) {
+  notify(method: string, params?: Record<string, unknown>): void {
     this._write(params === undefined ? { method } : { method, params });
   }
 
@@ -354,7 +558,7 @@ export class CodexAppServerClient {
     sandbox = 'workspace-write',
     onLog,
     onThreadBound,
-  }) {
+  }: RunTurnOptions): Promise<RunTurnHandle> {
     this._clearIdleTimer();
     this.activeCount += 1;
     let released = false;
@@ -375,7 +579,9 @@ export class CodexAppServerClient {
 
       if (activeThreadId) {
         const resumed = await this.request('thread/resume', { threadId: activeThreadId });
-        activeThreadId = resumed?.thread?.id || activeThreadId;
+        const resumedThread = resumed?.thread as Record<string, unknown> | undefined;
+        activeThreadId =
+          (typeof resumedThread?.id === 'string' ? resumedThread.id : null) || activeThreadId;
         onLog?.(`[codex app-server] resumed thread ${formatThreadUri(activeThreadId)}\n`);
       } else {
         const started = await this.request('thread/start', {
@@ -386,36 +592,44 @@ export class CodexAppServerClient {
           sandbox: sandbox || 'workspace-write',
           ...(model ? { model } : {}),
         });
-        activeThreadId = started?.thread?.id;
+        const startedThread = started?.thread as Record<string, unknown> | undefined;
+        activeThreadId = typeof startedThread?.id === 'string' ? startedThread.id : null;
         if (!activeThreadId) {
           throw new Error('codex app-server thread/start returned no thread id');
         }
         onLog?.(`[codex app-server] started thread ${formatThreadUri(activeThreadId)}\n`);
       }
 
-      const threadUri = formatThreadUri(activeThreadId);
-      onThreadBound?.({ threadId: activeThreadId, threadUri });
+      const boundThreadId = activeThreadId;
+      const threadUri = formatThreadUri(boundThreadId);
+      onThreadBound?.({ threadId: boundThreadId, threadUri });
 
-      let activeTurnId = null;
+      let activeTurnId: string | null = null;
       let finalMessage = '';
       let settled = false;
 
-      const matchesEvent = (params) => {
-        const evTurnId = params?.turnId || params?.turn?.id || null;
-        const evThreadId = params?.threadId || params?.thread?.id || null;
+      const matchesEvent = (params: Record<string, unknown>): boolean => {
+        const turnObj = params.turn as Record<string, unknown> | undefined;
+        const threadObj = params.thread as Record<string, unknown> | undefined;
+        const evTurnId =
+          (typeof params.turnId === 'string' ? params.turnId : null) ||
+          (typeof turnObj?.id === 'string' ? turnObj.id : null);
+        const evThreadId =
+          (typeof params.threadId === 'string' ? params.threadId : null) ||
+          (typeof threadObj?.id === 'string' ? threadObj.id : null);
         if (activeTurnId && evTurnId) return evTurnId === activeTurnId;
-        if (evThreadId) return evThreadId === activeThreadId;
+        if (evThreadId) return evThreadId === boundThreadId;
         // Fallback for older/minimal servers that omit both IDs only when single-active
         return this.activeCount <= 1;
       };
 
-      const completion = new Promise((resolve, reject) => {
+      const completion = new Promise<RunTurnCompletion>((resolve, reject) => {
         const off = this.onEvent((msg) => {
           if (settled) return;
           const method = msg?.method;
           const params = msg?.params || {};
 
-          if (method === 'opl/stderr' && params.text) {
+          if (method === 'opl/stderr' && typeof params.text === 'string') {
             if (this.activeCount <= 1) onLog?.(params.text);
             return;
           }
@@ -425,7 +639,7 @@ export class CodexAppServerClient {
             releaseSlot();
             reject(
               new Error(
-                `codex app-server exited before turn completed (${params.signal ?? params.code ?? 'unknown'})`,
+                `codex app-server exited before turn completed (${String(params.signal ?? params.code ?? 'unknown')})`,
               ),
             );
             return;
@@ -436,34 +650,52 @@ export class CodexAppServerClient {
             onLog?.(params.delta);
             return;
           }
-          if (method === 'item/completed' && params.item?.type === 'agentMessage') {
-            if (!matchesEvent(params)) return;
-            const text =
-              params.item?.text || params.item?.content?.map?.((c) => c.text || '').join('') || '';
-            if (text && !finalMessage) {
-              finalMessage = text;
-              onLog?.(`${text}\n`);
+          if (method === 'item/completed') {
+            const itemObj = params.item as Record<string, unknown> | undefined;
+            if (itemObj?.type === 'agentMessage') {
+              if (!matchesEvent(params)) return;
+              const contentArr = Array.isArray(itemObj.content)
+                ? (itemObj.content as Record<string, unknown>[])
+                : [];
+              const text =
+                (typeof itemObj.text === 'string' ? itemObj.text : '') ||
+                contentArr.map((c) => String(c.text || '')).join('');
+              if (text && !finalMessage) {
+                finalMessage = text;
+                onLog?.(`${text}\n`);
+              }
             }
             return;
           }
           if (method === 'turn/completed') {
             if (!matchesEvent(params)) return;
-            const completedTurn = params.turn || {};
+            const completedTurn = (params.turn || {}) as Record<string, unknown>;
             settled = true;
             off();
-            if (activeThreadId && this.process?.stdin?.writable) {
-              void this.request('thread/unsubscribe', { threadId: activeThreadId }, 3000).catch(() => {});
+            if (boundThreadId && this.process?.stdin?.writable) {
+              void this.request('thread/unsubscribe', { threadId: boundThreadId }, 3000).catch(
+                () => {},
+              );
             }
             releaseSlot();
-            const status = completedTurn.status || 'completed';
-            onLog?.(`\n[codex app-server] turn ${completedTurn.id || activeTurnId || ''} ${status}\n`);
+            const status =
+              typeof completedTurn.status === 'string' ? completedTurn.status : 'completed';
+            const completedTurnId =
+              (typeof completedTurn.id === 'string' ? completedTurn.id : null) || activeTurnId;
+            onLog?.(`\n[codex app-server] turn ${completedTurnId || ''} ${status}\n`);
             if (status === 'failed' || status === 'error') {
-              reject(new Error(completedTurn.error?.message || `Codex turn failed (${status})`));
+              const errObj = completedTurn.error as Record<string, unknown> | undefined;
+              reject(
+                new Error(
+                  (typeof errObj?.message === 'string' ? errObj.message : null) ||
+                    `Codex turn failed (${status})`,
+                ),
+              );
             } else {
               resolve({
-                threadId: activeThreadId,
+                threadId: boundThreadId,
                 threadUri,
-                turnId: completedTurn.id || activeTurnId,
+                turnId: completedTurnId,
                 status,
                 finalMessage: finalMessage.trim(),
               });
@@ -473,7 +705,7 @@ export class CodexAppServerClient {
       });
 
       const turnResp = await this.request('turn/start', {
-        threadId: activeThreadId,
+        threadId: boundThreadId,
         cwd: workdir,
         input: [{ type: 'text', text: prompt }],
         approvalPolicy,
@@ -481,18 +713,23 @@ export class CodexAppServerClient {
         ...(model ? { model } : {}),
         ...(reasoningEffort ? { effort: reasoningEffort } : {}),
       });
-      activeTurnId = turnResp?.turn?.id || null;
-      onThreadBound?.({ threadId: activeThreadId, threadUri, turnId: activeTurnId });
+      const turnObj = turnResp?.turn as Record<string, unknown> | undefined;
+      activeTurnId = typeof turnObj?.id === 'string' ? turnObj.id : null;
+      onThreadBound?.({ threadId: boundThreadId, threadUri, turnId: activeTurnId });
 
       return {
-        threadId: activeThreadId,
+        threadId: boundThreadId,
         threadUri,
         turnId: activeTurnId,
         completion,
         interrupt: async () => {
-          if (activeThreadId && activeTurnId && this.process?.stdin?.writable) {
+          if (boundThreadId && activeTurnId && this.process?.stdin?.writable) {
             try {
-              await this.request('turn/interrupt', { threadId: activeThreadId, turnId: activeTurnId }, 5000);
+              await this.request(
+                'turn/interrupt',
+                { threadId: boundThreadId, turnId: activeTurnId },
+                5000,
+              );
             } catch {
               // ignore interrupt failure
             }
@@ -505,7 +742,7 @@ export class CodexAppServerClient {
     }
   }
 
-  async _withServer(fn) {
+  async _withServer<T>(fn: () => Promise<T>): Promise<T> {
     this._clearIdleTimer();
     this.activeCount += 1;
     try {
@@ -519,17 +756,24 @@ export class CodexAppServerClient {
     }
   }
 
-  async listLoadedThreads({ cursor, limit } = {}) {
+  async listLoadedThreads({
+    cursor,
+    limit,
+  }: { cursor?: string; limit?: number } = {}): Promise<{
+    thread_ids: string[];
+    thread_uris: (string | null)[];
+    next_cursor: string | null;
+  }> {
     return this._withServer(async () => {
-      const params = {};
+      const params: Record<string, unknown> = {};
       if (cursor) params.cursor = cursor;
-      if (Number.isInteger(limit) && limit > 0) params.limit = limit;
+      if (typeof limit === 'number' && Number.isInteger(limit) && limit > 0) params.limit = limit;
       const resp = await this.request('thread/loaded/list', params);
-      const ids = Array.isArray(resp?.data) ? resp.data : [];
+      const ids = Array.isArray(resp?.data) ? (resp.data as string[]) : [];
       return {
         thread_ids: ids,
         thread_uris: ids.map((id) => formatThreadUri(id)),
-        next_cursor: resp?.nextCursor ?? null,
+        next_cursor: typeof resp?.nextCursor === 'string' ? resp.nextCursor : null,
       };
     });
   }
@@ -544,11 +788,17 @@ export class CodexAppServerClient {
     sortDirection,
     sourceKinds,
     includeLoaded = true,
-  } = {}) {
+  }: ListThreadsOptions = {}): Promise<{
+    threads: CodexThreadSummary[];
+    next_cursor: string | null;
+    backwards_cursor: string | null;
+    loaded_thread_ids: string[] | null;
+    server_pid: number | null;
+  }> {
     return this._withServer(async () => {
-      const params = {};
+      const params: Record<string, unknown> = {};
       if (cwd !== undefined && cwd !== null && cwd !== '') params.cwd = cwd;
-      if (Number.isInteger(limit) && limit > 0) params.limit = limit;
+      if (typeof limit === 'number' && Number.isInteger(limit) && limit > 0) params.limit = limit;
       if (cursor) params.cursor = cursor;
       if (typeof archived === 'boolean') params.archived = archived;
       if (searchTerm) params.searchTerm = searchTerm;
@@ -557,29 +807,43 @@ export class CodexAppServerClient {
       if (Array.isArray(sourceKinds) && sourceKinds.length > 0) params.sourceKinds = sourceKinds;
 
       const resp = await this.request('thread/list', params);
-      let loadedIds = null;
+      let loadedIds: Set<string> | null = null;
       if (includeLoaded) {
         try {
           const loadedResp = await this.request('thread/loaded/list', {});
-          loadedIds = new Set(Array.isArray(loadedResp?.data) ? loadedResp.data : []);
+          loadedIds = new Set(Array.isArray(loadedResp?.data) ? (loadedResp.data as string[]) : []);
         } catch {
           loadedIds = null;
         }
       }
 
-      const rawThreads = Array.isArray(resp?.data) ? resp.data : [];
-      const threads = rawThreads.map((t) => summarizeThread(t, loadedIds));
+      const rawThreads = Array.isArray(resp?.data)
+        ? (resp.data as Record<string, unknown>[])
+        : [];
+      const threads = rawThreads
+        .map((t) => summarizeThread(t, loadedIds))
+        .filter((t): t is CodexThreadSummary => t !== null);
       return {
         threads,
-        next_cursor: resp?.nextCursor ?? null,
-        backwards_cursor: resp?.backwardsCursor ?? null,
+        next_cursor: typeof resp?.nextCursor === 'string' ? resp.nextCursor : null,
+        backwards_cursor:
+          typeof resp?.backwardsCursor === 'string' ? resp.backwardsCursor : null,
         loaded_thread_ids: loadedIds ? [...loadedIds] : null,
         server_pid: this.process?.pid ?? null,
       };
     });
   }
 
-  async readThread(threadId, { includeTurns = true, maxTurns = 10, maxCharsPerItem = 2000 } = {}) {
+  async readThread(
+    threadId: string,
+    { includeTurns = true, maxTurns = 10, maxCharsPerItem = 2000 }: ReadThreadOptions = {},
+  ): Promise<{
+    thread: CodexThreadSummary | null;
+    active_turn_id: string | null;
+    total_turns: number;
+    turns: CodexTurnSummary[];
+    server_pid: number | null;
+  }> {
     const normalized = normalizeThreadId(threadId);
     if (!normalized) {
       throw new Error('thread_id must be a non-empty Codex thread ID or codex://threads/<id> URI.');
@@ -589,12 +853,12 @@ export class CodexAppServerClient {
         threadId: normalized,
         includeTurns: Boolean(includeTurns),
       });
-      const thread = resp?.thread;
+      const thread = resp?.thread as Record<string, unknown> | undefined;
       if (!thread) {
         throw new Error(`Codex thread not found: ${normalized}`);
       }
 
-      let rawTurns = Array.isArray(thread.turns) ? thread.turns : [];
+      let rawTurns: unknown[] = Array.isArray(thread.turns) ? thread.turns : [];
       if (includeTurns && rawTurns.length === 0) {
         try {
           const paged = await this.request('thread/turns/list', {
@@ -616,15 +880,26 @@ export class CodexAppServerClient {
       const sliced = includeTurns ? rawTurns.slice(-limit) : [];
       return {
         thread: summarizeThread(thread),
-        active_turn_id: activeTurn?.id ?? null,
+        active_turn_id: typeof activeTurn?.id === 'string' ? activeTurn.id : null,
         total_turns: rawTurns.length,
-        turns: sliced.map((turn) => summarizeTurn(turn, maxCharsPerItem)),
+        turns: sliced
+          .map((turn) => summarizeTurn(turn, maxCharsPerItem))
+          .filter((turn): turn is CodexTurnSummary => turn !== null),
         server_pid: this.process?.pid ?? null,
       };
     });
   }
 
-  async steerThread(threadId, { prompt, expectedTurnId } = {}) {
+  async steerThread(
+    threadId: string,
+    { prompt, expectedTurnId }: SteerThreadOptions = {},
+  ): Promise<{
+    thread_id: string;
+    thread_uri: string | null;
+    turn_id: string;
+    steered: boolean;
+    server_pid: number | null;
+  }> {
     const normalized = normalizeThreadId(threadId);
     if (!normalized) {
       throw new Error('thread_id must be a non-empty Codex thread ID or codex://threads/<id> URI.');
@@ -650,14 +925,23 @@ export class CodexAppServerClient {
       return {
         thread_id: normalized,
         thread_uri: formatThreadUri(normalized),
-        turn_id: resp?.turnId || targetTurnId,
+        turn_id: (typeof resp?.turnId === 'string' ? resp.turnId : null) || targetTurnId,
         steered: true,
         server_pid: this.process?.pid ?? null,
       };
     });
   }
 
-  async interruptThread(threadId, { turnId } = {}) {
+  async interruptThread(
+    threadId: string,
+    { turnId }: InterruptThreadOptions = {},
+  ): Promise<{
+    thread_id: string;
+    thread_uri: string | null;
+    turn_id: string;
+    interrupted: boolean;
+    server_pid: number | null;
+  }> {
     const normalized = normalizeThreadId(threadId);
     if (!normalized) {
       throw new Error('thread_id must be a non-empty Codex thread ID or codex://threads/<id> URI.');
@@ -686,7 +970,11 @@ export class CodexAppServerClient {
     });
   }
 
-  async manageThread(action, threadId, options = {}) {
+  async manageThread(
+    action: string,
+    threadId: string,
+    options: ManageThreadOptions = {},
+  ): Promise<Record<string, unknown>> {
     const normalized = normalizeThreadId(threadId);
     if (!normalized) {
       throw new Error('thread_id must be a non-empty Codex thread ID or codex://threads/<id> URI.');
@@ -729,7 +1017,7 @@ export class CodexAppServerClient {
           };
         }
         case 'fork': {
-          const forkParams = {
+          const forkParams: Record<string, unknown> = {
             threadId: normalized,
             excludeTurns: true,
             ...(options.cwd ? { cwd: options.cwd } : {}),
@@ -739,7 +1027,7 @@ export class CodexAppServerClient {
             ...(options.beforeTurnId ? { beforeTurnId: options.beforeTurnId } : {}),
           };
           const resp = await this.request('thread/fork', forkParams);
-          const forked = resp?.thread || {};
+          const forked = (resp?.thread || {}) as Record<string, unknown>;
           return {
             action,
             source_thread_id: normalized,
@@ -768,12 +1056,13 @@ export class CodexAppServerClient {
     });
   }
 
-  async _resolveActiveTurnId(normalizedThreadId) {
+  async _resolveActiveTurnId(normalizedThreadId: string): Promise<string | null> {
     const resp = await this.request('thread/read', {
       threadId: normalizedThreadId,
       includeTurns: true,
     });
-    let turns = Array.isArray(resp?.thread?.turns) ? resp.thread.turns : [];
+    const threadObj = resp?.thread as Record<string, unknown> | undefined;
+    let turns: unknown[] = Array.isArray(threadObj?.turns) ? threadObj.turns : [];
     if (turns.length === 0) {
       try {
         const paged = await this.request('thread/turns/list', {
@@ -787,10 +1076,11 @@ export class CodexAppServerClient {
         // ignore if unsupported
       }
     }
-    return findActiveTurn(turns)?.id ?? null;
+    const active = findActiveTurn(turns);
+    return typeof active?.id === 'string' ? active.id : null;
   }
 
-  async close() {
+  async close(): Promise<void> {
     this._clearIdleTimer();
     const child = this.process;
     this.process = null;
@@ -802,7 +1092,7 @@ export class CodexAppServerClient {
     } catch {
       // ignore
     }
-    await new Promise((resolve) => {
+    await new Promise<void>((resolve) => {
       const t1 = setTimeout(() => {
         if (child.exitCode === null) {
           try {
@@ -832,23 +1122,23 @@ export class CodexAppServerClient {
     });
   }
 
-  _write(frame) {
+  _write(frame: Record<string, unknown>): void {
     if (!this.process?.stdin?.writable) return;
     this.process.stdin.write(`${JSON.stringify(frame)}\n`);
   }
 
-  _consumeLine(line, child) {
+  _consumeLine(line: string, child: AppServerProcess): void {
     if (this.process !== child) return;
     const trimmed = line.trim();
     if (!trimmed) return;
-    let msg;
+    let msg: ServerEventMessage;
     try {
-      msg = JSON.parse(trimmed);
+      msg = JSON.parse(trimmed) as ServerEventMessage;
     } catch {
       return;
     }
 
-    if (msg.id !== undefined && !msg.method) {
+    if (typeof msg.id === 'number' && !msg.method) {
       const pending = this.pending.get(msg.id);
       if (!pending) return;
       this.pending.delete(msg.id);
@@ -873,7 +1163,7 @@ export class CodexAppServerClient {
     this._emit(msg);
   }
 
-  _handleServerRequest(msg) {
+  _handleServerRequest(msg: ServerEventMessage): void {
     this._emit(msg);
     const method = String(msg.method || '');
     if (method.includes('approval') || method.includes('Approval')) {
@@ -883,7 +1173,7 @@ export class CodexAppServerClient {
     }
   }
 
-  _emit(msg) {
+  _emit(msg: ServerEventMessage): void {
     for (const listener of this.eventListeners) {
       try {
         listener(msg);
@@ -893,7 +1183,7 @@ export class CodexAppServerClient {
     }
   }
 
-  _failAll(err) {
+  _failAll(err: Error): void {
     for (const pending of this.pending.values()) {
       clearTimeout(pending.timer);
       pending.reject(err);

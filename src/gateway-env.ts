@@ -4,7 +4,60 @@ import path from 'node:path';
 
 const DEFAULT_GATEWAY_BASE_URL = 'https://gateway.medopl.com/v1';
 
-export function getGatewayConfigPath() {
+interface RawGatewayConfigFile {
+  base_url?: string;
+  baseUrl?: string;
+  claude_api_key?: string;
+  claudeApiKey?: string;
+  claude_base_url?: string;
+  claudeBaseUrl?: string;
+  gemini_api_key?: string;
+  geminiApiKey?: string;
+  gemini_base_url?: string;
+  geminiBaseUrl?: string;
+  openai_api_key?: string;
+  openaiApiKey?: string;
+  openai_base_url?: string;
+  openaiBaseUrl?: string;
+}
+
+export interface ResolvedGatewayConfig {
+  configPath: string;
+  baseUrl: string;
+  claude: {
+    apiKey: string | null;
+    baseUrl: string;
+    requireGateway: boolean;
+  };
+  gemini: {
+    apiKey: string | null;
+    baseUrl: string;
+  };
+  openai: {
+    apiKey: string | null;
+    baseUrl: string;
+  };
+}
+
+export interface BackendGatewayOverrides {
+  env: Record<string, string>;
+  extraArgs: string[];
+}
+
+export interface GatewayInspection {
+  config_path: string;
+  config_exists: boolean;
+  default_base_url: string;
+  claude_gateway_ready: boolean;
+  claude_base_url: string;
+  agy_gateway_override: boolean;
+  agy_base_url: string;
+  codex_gateway_override: boolean;
+  codex_note: string;
+  dsh_note: string;
+}
+
+export function getGatewayConfigPath(): string {
   if (process.env.OPL_GATEWAY_CONFIG_PATH) {
     return process.env.OPL_GATEWAY_CONFIG_PATH;
   }
@@ -16,28 +69,28 @@ export function getGatewayConfigPath() {
   return preferred;
 }
 
-function readGatewayConfigFile() {
+function readGatewayConfigFile(): RawGatewayConfigFile {
   const filePath = getGatewayConfigPath();
   try {
     const raw = fs.readFileSync(filePath, 'utf8');
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === 'object' ? parsed : {};
+    const parsed: unknown = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? (parsed as RawGatewayConfigFile) : {};
   } catch {
     return {};
   }
 }
 
-function stripTrailingV1(url) {
+function stripTrailingV1(url: string | undefined): string {
   return String(url || '').trim().replace(/\/+$/, '').replace(/\/v1$/i, '');
 }
 
-function ensureTrailingV1(url) {
+function ensureTrailingV1(url: string | undefined): string {
   const clean = String(url || '').trim().replace(/\/+$/, '');
   if (!clean) return DEFAULT_GATEWAY_BASE_URL;
   return /\/v1$/i.test(clean) ? clean : `${clean}/v1`;
 }
 
-export function resolveGatewayConfig() {
+export function resolveGatewayConfig(): ResolvedGatewayConfig {
   const fileCfg = readGatewayConfigFile();
   const baseUrl =
     process.env.OPL_GATEWAY_BASE_URL ||
@@ -109,7 +162,7 @@ export function resolveGatewayConfig() {
  * Resolve OPL Gateway environment overrides and extra CLI flags per backend.
  * Mirrors opl-dsh's adapter conventions (especially fail-closed OPL Gateway enforcement for Claude Code).
  */
-export function resolveBackendGatewayOverrides(backendId) {
+export function resolveBackendGatewayOverrides(backendId: string): BackendGatewayOverrides {
   const cfg = resolveGatewayConfig();
 
   if (backendId === 'claude') {
@@ -163,7 +216,7 @@ export function resolveBackendGatewayOverrides(backendId) {
   return { env: {}, extraArgs: [] };
 }
 
-export function inspectGatewayConfig() {
+export function inspectGatewayConfig(): GatewayInspection {
   const cfg = resolveGatewayConfig();
   return {
     config_path: cfg.configPath,

@@ -4,16 +4,32 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { getBackendStatusList, resolveExecutable } from '../src/backends.mjs';
-import { inspectGatewayConfig } from '../src/gateway-env.mjs';
-import { pingDaemon } from '../src/daemon-client.mjs';
+import { getBackendStatusList, resolveExecutable } from '../src/backends.ts';
+import { inspectGatewayConfig } from '../src/gateway-env.ts';
+import { pingDaemon } from '../src/daemon-client.ts';
+
+interface SafeCommandResult {
+  ok: boolean;
+  status: number | null;
+  stdout: string;
+  stderr: string;
+}
+
+interface HandshakeResult {
+  ok: boolean;
+  serverName?: string;
+  serverVersion?: string;
+  toolCount?: number;
+  nonDestructiveCount?: number;
+  error?: string;
+}
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const REPO_DIR = path.resolve(__dirname, '..');
 const USER_HOME = process.env.OPL_USER_HOME || os.homedir();
 
-function runSafe(cmd, args = [], timeout = 4000) {
+function runSafe(cmd: string, args: string[] = [], timeout = 4000): SafeCommandResult {
   const res = spawnSync(cmd, args, {
     encoding: 'utf8',
     timeout,
@@ -27,7 +43,7 @@ function runSafe(cmd, args = [], timeout = 4000) {
   };
 }
 
-function testNonInteractiveMcpHandshake(scriptPath) {
+function testNonInteractiveMcpHandshake(scriptPath: string): HandshakeResult {
   const initPayload = JSON.stringify({
     jsonrpc: '2.0',
     id: 1,
@@ -61,20 +77,24 @@ function testNonInteractiveMcpHandshake(scriptPath) {
 
   const lines = (res.stdout || '').split('\n').filter(Boolean);
   try {
-    const parsed = lines.map((l) => JSON.parse(l));
+    const parsed = lines.map((l) => JSON.parse(l) as Record<string, unknown>);
     const initResp = parsed.find((m) => m.id === 1);
     const listResp = parsed.find((m) => m.id === 2);
-    const tools = listResp?.result?.tools ?? [];
+    const initResult = initResp?.result as { serverInfo?: { name?: string; version?: string } } | undefined;
+    const listResult = listResp?.result as {
+      tools?: Array<{ annotations?: { destructiveHint?: boolean } }>;
+    } | undefined;
+    const tools = listResult?.tools ?? [];
     const nonDestructiveCount = tools.filter((t) => t?.annotations?.destructiveHint === false).length;
     return {
-      ok: Boolean(initResp?.result?.serverInfo && tools.length > 0),
-      serverName: initResp?.result?.serverInfo?.name,
-      serverVersion: initResp?.result?.serverInfo?.version,
+      ok: Boolean(initResult?.serverInfo && tools.length > 0),
+      serverName: initResult?.serverInfo?.name,
+      serverVersion: initResult?.serverInfo?.version,
       toolCount: tools.length,
       nonDestructiveCount,
     };
   } catch (err) {
-    return { ok: false, error: err.message };
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }
 }
 
@@ -91,7 +111,9 @@ const dshBin = resolveExecutable('DSH_BIN', 'dsh');
 console.log(`   - cua-driver (Recommended): ${cuaBin ? `FOUND (${cuaBin})` : 'NOT FOUND'}`);
 if (cuaBin) {
   const doc = runSafe(cuaBin, ['permissions', 'status'], 6000);
-  console.log(`     cua-driver permissions  : ${doc.ok ? doc.stdout.replace(/\s+/g, ' ') : `WARN (${doc.stderr || doc.stdout || 'run cua-driver permissions grant'})`}`);
+  console.log(
+    `     cua-driver permissions  : ${doc.ok ? doc.stdout.replace(/\s+/g, ' ') : `WARN (${doc.stderr || doc.stdout || 'run cua-driver permissions grant'})`}`,
+  );
 }
 console.log(`   - dsh (Fallback cua-mcp)  : ${dshBin ? `FOUND (${dshBin})` : 'NOT FOUND'}`);
 if (dshBin) {
@@ -113,19 +135,27 @@ if (daemonStatus.running) {
 
 console.log('\n3) 本机任务助手（异步执行，Codex 使用 codex app-server）');
 for (const b of getBackendStatusList()) {
-  console.log(`   - ${b.id.padEnd(7)} : ${b.available ? `FOUND (${b.binary_path})` : `NOT FOUND (set ${b.env_override} or install)`}`);
+  console.log(
+    `   - ${b.id.padEnd(7)} : ${b.available ? `FOUND (${b.binary_path})` : `NOT FOUND (set ${b.env_override} or install)`}`,
+  );
 }
 
 const gw = inspectGatewayConfig();
 console.log('\n3b) OPL Gateway API Key 就绪检查（对齐 opl-dsh）');
 console.log(`   - 配置文件               : ${gw.config_path} (${gw.config_exists ? 'FOUND' : '未创建'})`);
 console.log(`   - 默认 Gateway 地址      : ${gw.default_base_url}`);
-console.log(`   - claude (强制 Gateway)  : ${gw.claude_gateway_ready ? `READY (${gw.claude_base_url})` : 'BLOCKED（需配置 OPL_GATEWAY_CLAUDE_API_KEY 或 gateway.json）'}`);
-console.log(`   - agy (Gateway 覆写)     : ${gw.agy_gateway_override ? `EXPLICIT (${gw.agy_base_url})` : '继承本机 Antigravity 桌面配置'}`);
-console.log(`   - codex                  : ${gw.codex_gateway_override ? 'EXPLICIT API KEY' : '继承 ~/.codex/config.toml + 钥匙串（由 opl-dsh 配置）'}`);
+console.log(
+  `   - claude (强制 Gateway)  : ${gw.claude_gateway_ready ? `READY (${gw.claude_base_url})` : 'BLOCKED（需配置 OPL_GATEWAY_CLAUDE_API_KEY 或 gateway.json）'}`,
+);
+console.log(
+  `   - agy (Gateway 覆写)     : ${gw.agy_gateway_override ? `EXPLICIT (${gw.agy_base_url})` : '继承本机 Antigravity 桌面配置'}`,
+);
+console.log(
+  `   - codex                  : ${gw.codex_gateway_override ? 'EXPLICIT API KEY' : '继承 ~/.codex/config.toml + 钥匙串（由 opl-dsh 配置）'}`,
+);
 console.log(`   - dsh                    : 继承 ~/.dsh OPL Gateway 账户`);
 
-console.log('\n3) MCP 非交互启动检查');
+console.log('\n4) MCP 非交互启动检查');
 const runnerScript = path.join(REPO_DIR, 'bin', 'agent-runner-mcp.sh');
 const desktopScript = path.join(REPO_DIR, 'bin', 'desktop-mcp.sh');
 
@@ -146,7 +176,7 @@ if (handshake.ok) {
   console.log(`   - agent-runner-mcp.sh : FAIL (${handshake.error})`);
 }
 
-console.log('\n4) Gemini for Mac Local MCP 配置\n');
+console.log('\n5) Gemini for Mac Local MCP 配置\n');
 console.log('   [MCP #1] 桌面操控');
 console.log('   - Server Name : OPL Desktop Control');
 console.log('   - Description : 后台操控 Mac 桌面和浏览器；优先使用 Cua Driver');

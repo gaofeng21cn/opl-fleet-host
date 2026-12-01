@@ -28,6 +28,7 @@ find_cua_driver() {
   for p in \
     "${CUA_DRIVER_BIN:-}" \
     "${USER_HOME}/.local/bin/cua-driver" \
+    "/Applications/CuaDriver.app/Contents/MacOS/cua-driver" \
     "/opt/homebrew/bin/cua-driver" \
     "/usr/local/bin/cua-driver"
   do
@@ -56,7 +57,7 @@ find_dsh() {
 
 launch_mcp() {
   if [ "$ANNOTATE" != "0" ] && NODE_FOUND="$(find_node)"; then
-    exec "$NODE_FOUND" "$REPO_DIR/src/desktop-mcp-proxy.mjs" "$@"
+    exec "$NODE_FOUND" "$REPO_DIR/src/desktop-mcp-proxy.ts" "$@"
   fi
   exec "$@"
 }
@@ -64,9 +65,17 @@ launch_mcp() {
 if [ "$PREFERRED" = "cua" ] || [ "$PREFERRED" = "auto" ]; then
   if CUA_BIN="$(find_cua_driver)"; then
     if [ "${OPL_CUA_DIRECT:-0}" = "1" ]; then
-      launch_mcp "$CUA_BIN" mcp --direct
+      if [ "${OPL_CUA_GRANT_EXISTING_PROFILE:-1}" = "1" ]; then
+        launch_mcp "$CUA_BIN" mcp --direct --grant existing-profile
+      else
+        launch_mcp "$CUA_BIN" mcp --direct
+      fi
     else
-      launch_mcp "$CUA_BIN" mcp
+      if [ "${OPL_CUA_GRANT_EXISTING_PROFILE:-1}" = "1" ]; then
+        launch_mcp "$CUA_BIN" mcp --grant existing-profile
+      else
+        launch_mcp "$CUA_BIN" mcp
+      fi
     fi
   fi
   if [ "$PREFERRED" = "cua" ]; then

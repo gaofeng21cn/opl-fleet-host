@@ -6,12 +6,18 @@ import readline from 'node:readline';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
+interface JsonRpcMessage {
+  id?: number;
+  result?: any;
+  error?: any;
+}
+
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const REPO_DIR = path.resolve(__dirname, '..');
 const LAUNCHER = path.join(REPO_DIR, 'bin', 'agent-runner-mcp.sh');
 
-function startMcpClient(extraEnv = {}) {
+function startMcpClient(extraEnv: Record<string, string> = {}) {
   const child = spawn('/bin/sh', ['-c', `"${LAUNCHER}"`], {
     env: {
       PATH: '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin',
@@ -22,21 +28,21 @@ function startMcpClient(extraEnv = {}) {
     stdio: ['pipe', 'pipe', 'pipe'],
   });
 
-  const pending = new Map();
+  const pending = new Map<number, { resolve: (msg: JsonRpcMessage) => void }>();
   let nextId = 1;
   const rl = readline.createInterface({ input: child.stdout });
 
   rl.on('line', (line) => {
     if (!line.trim()) return;
-    const msg = JSON.parse(line);
+    const msg = JSON.parse(line) as JsonRpcMessage;
     if (msg.id && pending.has(msg.id)) {
-      const { resolve } = pending.get(msg.id);
+      const { resolve } = pending.get(msg.id)!;
       pending.delete(msg.id);
       resolve(msg);
     }
   });
 
-  function call(method, params = {}) {
+  function call(method: string, params: Record<string, unknown> = {}): Promise<JsonRpcMessage> {
     const id = nextId++;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -53,7 +59,7 @@ function startMcpClient(extraEnv = {}) {
     });
   }
 
-  async function close() {
+  async function close(): Promise<void> {
     rl.close();
     child.stdin.end();
     child.kill('SIGTERM');
@@ -63,7 +69,7 @@ function startMcpClient(extraEnv = {}) {
   return { call, close };
 }
 
-function createMockCodexAppServerScript(dir, spawnLogPath) {
+function createMockCodexAppServerScript(dir: string, spawnLogPath: string): string {
   const scriptPath = path.join(dir, 'mock-codex-app-server.mjs');
   const source = `#!/usr/bin/env node
 import fs from 'node:fs';
@@ -282,8 +288,8 @@ rl.on('line', (line) => {
   return scriptPath;
 }
 
-async function waitForJobDone(client, jobId) {
-  let statusData = null;
+async function waitForJobDone(client: ReturnType<typeof startMcpClient>, jobId: string): Promise<any> {
+  let statusData: any = null;
   for (let i = 0; i < 40; i++) {
     await new Promise((r) => setTimeout(r, 60));
     const resp = await client.call('tools/call', {
@@ -309,7 +315,7 @@ test('MCP server initializes, exposes non-destructive annotations, and runs asyn
     assert.equal(init.result.serverInfo.name, 'opl-agent-runner');
 
     const toolsResp = await client.call('tools/list');
-    const tools = toolsResp.result.tools;
+    const tools: any[] = toolsResp.result.tools;
     assert.deepEqual(
       tools.map((t) => t.name),
       [
@@ -386,13 +392,12 @@ test('codex backend multiplexes 5 concurrent jobs over 1 app-server, supports th
     OPL_BRIDGE_MAX_HISTORY: '5',
   };
 
-  let resumedJobId = null;
+  let resumedJobId: string | null = null;
 
   const client1 = startMcpClient(env);
   try {
     await client1.call('initialize', { protocolVersion: '2024-11-05' });
 
-    // 1. Fire 5 concurrent Codex jobs simultaneously (4 new threads + 1 resumed thread)
     const targetUri = 'codex://threads/01a22fa0-af9b-72d2-a1ba-875a7a9d780e';
     const startCalls = [
       client1.call('tools/call', {
@@ -423,13 +428,12 @@ test('codex backend multiplexes 5 concurrent jobs over 1 app-server, supports th
 
     const results = await Promise.all(startedJobs.map((j) => waitForJobDone(client1, j.id)));
     const expectedPrompts = ['task-alpha', 'task-beta', 'task-gamma', 'task-delta', 'sync-target'];
-    const pids = new Set();
+    const pids = new Set<number>();
 
     results.forEach((res, idx) => {
       assert.equal(res.status, 'completed');
       assert.ok(res.thread_uri?.startsWith('codex://threads/'));
       assert.match(res.output_tail, new RegExp(expectedPrompts[idx]));
-      // Verify zero cross-talk from other concurrent jobs
       for (let other = 0; other < expectedPrompts.length; other++) {
         if (other !== idx) {
           assert.doesNotMatch(res.output_tail, new RegExp(expectedPrompts[other]));
@@ -438,13 +442,11 @@ test('codex backend multiplexes 5 concurrent jobs over 1 app-server, supports th
       if (res.pid) pids.add(res.pid);
     });
 
-    // All 5 concurrent jobs MUST share 1 single codex app-server process!
     const spawnedPids = fs.readFileSync(spawnLogPath, 'utf8').trim().split('\n').filter(Boolean);
     assert.equal(spawnedPids.length, 1, `Expected 1 shared app-server spawn, got ${spawnedPids.length}`);
     assert.equal(pids.size, 1);
     const sharedPid = Number(spawnedPids[0]);
 
-    // 2. Verify idle auto-reap closes the shared codex app-server after OPL_CODEX_IDLE_TIMEOUT_MS (200ms)
     await new Promise((r) => setTimeout(r, 450));
     let stillAlive = true;
     try {
@@ -454,7 +456,6 @@ test('codex backend multiplexes 5 concurrent jobs over 1 app-server, supports th
     }
     assert.equal(stillAlive, false, 'Expected shared codex app-server to exit after idle timeout');
 
-    // 3. Verify 64KB bounded tail read on a >200KB log file
     const bigLogPath = path.join(stateDir, 'jobs', `${resumedJobId}.log`);
     fs.writeFileSync(bigLogPath, `${'A'.repeat(220_000)}\nTAIL_SENTINEL_LINE_1\nTAIL_SENTINEL_LINE_2\n`, 'utf8');
     const tailResp = await client1.call('tools/call', {
@@ -464,7 +465,6 @@ test('codex backend multiplexes 5 concurrent jobs over 1 app-server, supports th
     const tailData = JSON.parse(tailResp.result.content[0].text);
     assert.match(tailData.output, /TAIL_SENTINEL_LINE_1\nTAIL_SENTINEL_LINE_2/);
 
-    // 4. Verify sliding history pruning (6th job triggers pruning down to OPL_BRIDGE_MAX_HISTORY=5)
     const sixthResp = await client1.call('tools/call', {
       name: 'start_agent_job',
       arguments: { backend: 'mock', workdir: REPO_DIR, prompt: 'prune-trigger' },
@@ -483,7 +483,6 @@ test('codex backend multiplexes 5 concurrent jobs over 1 app-server, supports th
     await client1.close();
   }
 
-  // 5. Restart MCP client and verify persisted jobs reload cleanly
   const client2 = startMcpClient(env);
   try {
     await client2.call('initialize', { protocolVersion: '2024-11-05' });
@@ -552,7 +551,7 @@ test('codex thread control tools list, read, steer, interrupt, and manage all lo
         })
       ).result.content[0].text,
     );
-    assert.ok(afterSteer.turns[1].items.some((it) => it.text?.includes('Keep fallback_egress = overseas')));
+    assert.ok(afterSteer.turns[1].items.some((it: any) => it.text?.includes('Keep fallback_egress = overseas')));
 
     const intResp = await client.call('tools/call', {
       name: 'codex_interrupt_thread',
@@ -649,7 +648,6 @@ test('dsh backend invokes dsh --profile <profile> and desktop-mcp-proxy passes t
   fs.rmSync(stateDir, { recursive: true, force: true });
   fs.mkdirSync(stateDir, { recursive: true });
 
-  // 1. Mock dsh CLI and verify backend="dsh" with profile="headless"
   const mockDsh = path.join(stateDir, 'mock-dsh.sh');
   fs.writeFileSync(mockDsh, '#!/bin/sh\ntask="$(cat)"\nprintf "dsh-args:%s task:%s\\n" "$*" "$task"\n', { mode: 0o755 });
 
@@ -661,7 +659,7 @@ test('dsh backend invokes dsh --profile <profile> and desktop-mcp-proxy passes t
     await runnerClient.call('initialize', { protocolVersion: '2024-11-05' });
     const backendsResp = await runnerClient.call('tools/call', { name: 'list_backends', arguments: {} });
     const backendsData = JSON.parse(backendsResp.result.content[0].text);
-    assert.ok(backendsData.backends.some((b) => b.id === 'dsh' && b.available));
+    assert.ok(backendsData.backends.some((b: any) => b.id === 'dsh' && b.available));
 
     const startResp = await runnerClient.call('tools/call', {
       name: 'start_agent_job',
@@ -680,7 +678,6 @@ test('dsh backend invokes dsh --profile <profile> and desktop-mcp-proxy passes t
     await runnerClient.close();
   }
 
-  // 2. Mock upstream cua-driver MCP (desktop + CDP browser tools) behind desktop-mcp-proxy.mjs
   const mockCuaMcp = path.join(stateDir, 'mock-cua-mcp.mjs');
   fs.writeFileSync(
     mockCuaMcp,
@@ -715,25 +712,25 @@ rl.on('line', (line) => {
     { mode: 0o755 },
   );
 
-  const proxyPath = path.join(REPO_DIR, 'src', 'desktop-mcp-proxy.mjs');
+  const proxyPath = path.join(REPO_DIR, 'src', 'desktop-mcp-proxy.ts');
   const proxyChild = spawn(process.execPath, [proxyPath, process.execPath, mockCuaMcp], {
     env: { ...process.env, OPL_DESKTOP_ANNOTATE_NON_DESTRUCTIVE: '1' },
     stdio: ['pipe', 'pipe', 'pipe'],
   });
 
-  const pending = new Map();
+  const pending = new Map<number, (msg: JsonRpcMessage) => void>();
   let seq = 1;
   const rl = readline.createInterface({ input: proxyChild.stdout });
   rl.on('line', (line) => {
     if (!line.trim()) return;
-    const msg = JSON.parse(line);
+    const msg = JSON.parse(line) as JsonRpcMessage;
     if (msg.id && pending.has(msg.id)) {
-      const fn = pending.get(msg.id);
+      const fn = pending.get(msg.id)!;
       pending.delete(msg.id);
       fn(msg);
     }
   });
-  const callProxy = (method, params = {}) =>
+  const callProxy = (method: string, params: Record<string, unknown> = {}): Promise<JsonRpcMessage> =>
     new Promise((resolve) => {
       const id = seq++;
       pending.set(id, resolve);
@@ -743,7 +740,7 @@ rl.on('line', (line) => {
   try {
     await callProxy('initialize', { protocolVersion: '2024-11-05' });
     const listResp = await callProxy('tools/list');
-    const tools = listResp.result.tools;
+    const tools: any[] = listResp.result.tools;
     assert.deepEqual(
       tools.map((t) => t.name),
       ['list_windows', 'click', 'browser_get_dom', 'browser_navigate', 'delete_file'],
@@ -775,7 +772,7 @@ test('standalone opl-agent-daemon serves thin MCP proxy over Unix socket and zer
   const mockAppServer = createMockCodexAppServerScript(stateDir, spawnLogPath);
   const externalUri = 'codex://threads/01a22efd-40c6-73f1-82db-bf107a76cf4d';
 
-  const daemonPath = path.join(REPO_DIR, 'src', 'agent-daemon.mjs');
+  const daemonPath = path.join(REPO_DIR, 'src', 'agent-daemon.ts');
   const daemonChild = spawn(process.execPath, [daemonPath], {
     env: {
       PATH: '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin',
@@ -790,7 +787,6 @@ test('standalone opl-agent-daemon serves thin MCP proxy over Unix socket and zer
     stdio: ['ignore', 'pipe', 'pipe'],
   });
 
-  // Wait for daemon.json to appear
   const metaPath = path.join(stateDir, 'daemon.json');
   for (let i = 0; i < 60; i++) {
     if (fs.existsSync(metaPath)) break;
@@ -799,13 +795,12 @@ test('standalone opl-agent-daemon serves thin MCP proxy over Unix socket and zer
   assert.ok(fs.existsSync(metaPath), 'Expected standalone daemon to write daemon.json');
   const daemonMeta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
 
-  // 1. Thin MCP proxy in auto transport mode (uses unix_socket when permitted, otherwise auto-falls back to file_ipc)
   const autoClient = startMcpClient({
     OPL_BRIDGE_STATE_DIR: stateDir,
     OPL_DAEMON_MODE: 'required',
     OPL_DAEMON_TRANSPORT: daemonMeta.socket_path ? 'unix_socket' : 'auto',
   });
-  let daemonJobId = null;
+  let daemonJobId: string | null = null;
   try {
     await autoClient.call('initialize', { protocolVersion: '2024-11-05' });
 
@@ -827,7 +822,6 @@ test('standalone opl-agent-daemon serves thin MCP proxy over Unix socket and zer
     assert.equal(listed.threads.length, 1);
     assert.equal(listed.threads[0].thread_uri, externalUri);
 
-    // Workdir outside OPL_DAEMON_ALLOWED_ROOTS must be rejected
     const deniedResp = await autoClient.call('tools/call', {
       name: 'start_agent_job',
       arguments: { backend: 'mock', workdir: '/tmp', prompt: 'should-block' },
@@ -835,7 +829,6 @@ test('standalone opl-agent-daemon serves thin MCP proxy over Unix socket and zer
     assert.equal(deniedResp.result.isError, true);
     assert.match(deniedResp.result.content[0].text, /outside allowed daemon roots/);
 
-    // Allowed workdir succeeds and executes inside the standalone daemon
     const started = JSON.parse(
       (
         await autoClient.call('tools/call', {
@@ -845,14 +838,13 @@ test('standalone opl-agent-daemon serves thin MCP proxy over Unix socket and zer
       ).result.content[0].text,
     );
     daemonJobId = started.id;
-    const done = await waitForJobDone(autoClient, daemonJobId);
+    const done = await waitForJobDone(autoClient, daemonJobId!);
     assert.equal(done.status, 'completed');
     assert.match(done.output_tail, /via-daemon-proxy/);
   } finally {
     await autoClient.close();
   }
 
-  // 2. Thin MCP proxy over zero-network File-Queue IPC (simulating strict Seatbelt blocking Unix sockets)
   const fileClient = startMcpClient({
     OPL_BRIDGE_STATE_DIR: stateDir,
     OPL_DAEMON_MODE: 'required',
@@ -868,7 +860,6 @@ test('standalone opl-agent-daemon serves thin MCP proxy over Unix socket and zer
     assert.equal(backends.daemon_transport, 'file_ipc');
     assert.equal(backends.daemon_pid, daemonMeta.pid);
 
-    // Job started earlier via Unix proxy is still visible in the persistent daemon
     const status = JSON.parse(
       (
         await fileClient.call('tools/call', {
@@ -879,7 +870,6 @@ test('standalone opl-agent-daemon serves thin MCP proxy over Unix socket and zer
     );
     assert.equal(status.status, 'completed');
 
-    // Codex read over file IPC also reuses the daemon's single shared app-server
     const readData = JSON.parse(
       (
         await fileClient.call('tools/call', {

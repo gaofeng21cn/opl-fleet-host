@@ -1,13 +1,56 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { resolveBackendGatewayOverrides } from './gateway-env.mjs';
+import { resolveBackendGatewayOverrides } from './gateway-env.ts';
 
 const REAL_HOME = process.env.OPL_USER_HOME || os.homedir();
 
-function candidatePathsFor(name, extraCandidates = []) {
+export type BuiltinBackendId = 'codex' | 'dsh' | 'claude' | 'agy';
+export type BackendId = BuiltinBackendId | 'mock';
+
+export interface BackendCommandParams {
+  workdir: string;
+  prompt: string;
+  sandbox?: string;
+  model?: string;
+  reasoningEffort?: string;
+  profile?: string;
+  extraArgs?: string[];
+}
+
+export interface BuildCommandInput extends BackendCommandParams {
+  binary: string;
+}
+
+export interface ResolvedBackendCommand {
+  binary: string;
+  args: string[];
+  cwd: string;
+  stdin?: string;
+  env?: Record<string, string>;
+}
+
+export interface BackendDefinition {
+  id: BuiltinBackendId;
+  label: string;
+  envVar: string;
+  binaryName: string;
+  description: string;
+  buildCommand(input: BuildCommandInput): ResolvedBackendCommand;
+}
+
+export interface BackendStatus {
+  id: string;
+  label: string;
+  description: string;
+  available: boolean;
+  binary_path: string | null;
+  env_override: string;
+}
+
+function candidatePathsFor(name: string, extraCandidates: string[] = []): string[] {
   const homes = new Set([REAL_HOME, os.homedir()].filter(Boolean));
-  const candidates = [];
+  const candidates: string[] = [];
 
   for (const h of homes) {
     candidates.push(
@@ -33,7 +76,21 @@ function candidatePathsFor(name, extraCandidates = []) {
   return [...new Set(candidates)];
 }
 
-export function resolveExecutable(envVar, name, extraCandidates = []) {
+function isExecutable(filePath: string): boolean {
+  try {
+    fs.accessSync(filePath, fs.constants.X_OK);
+    const stat = fs.statSync(filePath);
+    return stat.isFile();
+  } catch {
+    return false;
+  }
+}
+
+export function resolveExecutable(
+  envVar: string,
+  name: string,
+  extraCandidates: string[] = [],
+): string | null {
   const fromEnv = process.env[envVar];
   if (fromEnv && isExecutable(fromEnv)) {
     return fromEnv;
@@ -47,17 +104,7 @@ export function resolveExecutable(envVar, name, extraCandidates = []) {
   return null;
 }
 
-function isExecutable(filePath) {
-  try {
-    fs.accessSync(filePath, fs.constants.X_OK);
-    const stat = fs.statSync(filePath);
-    return stat.isFile();
-  } catch {
-    return false;
-  }
-}
-
-export const BACKENDS = {
+export const BACKENDS: Record<BuiltinBackendId, BackendDefinition> = {
   codex: {
     id: 'codex',
     label: 'OpenAI Codex (codex app-server)',
@@ -122,21 +169,20 @@ export const BACKENDS = {
     binaryName: 'agy',
     description: 'Antigravity CLI engineering runner.',
     buildCommand({ binary, prompt, workdir, model, extraArgs }) {
-      const args = ['--print', '--output-format', 'text'];
+      const args = [`--print=${prompt}`, '--output-format', 'text'];
       if (model) {
         args.push('--model', model);
       }
       if (Array.isArray(extraArgs) && extraArgs.length > 0) {
         args.push(...extraArgs);
       }
-      args.push(prompt);
       return { binary, args, cwd: workdir };
     },
   },
 };
 
-export function getBackendStatusList() {
-  const list = Object.values(BACKENDS).map((b) => {
+export function getBackendStatusList(): BackendStatus[] {
+  const list: BackendStatus[] = Object.values(BACKENDS).map((b) => {
     const resolved = resolveExecutable(b.envVar, b.binaryName);
     return {
       id: b.id,
@@ -162,14 +208,18 @@ export function getBackendStatusList() {
   return list;
 }
 
-export function resolveBackendCommand(backendId, params) {
+export function resolveBackendCommand(
+  backendId: string,
+  params: BackendCommandParams,
+): ResolvedBackendCommand {
   if (backendId === 'mock' && process.env.OPL_BRIDGE_ENABLE_MOCK === '1') {
     const mode = params.prompt.startsWith('SLEEP:')
       ? Number(params.prompt.split(':')[1]) || 5
       : 0;
-    const script = mode > 0
-      ? `console.log("mock started"); setTimeout(() => { console.log("mock done"); }, ${mode * 1000});`
-      : `console.log("mock echo: " + process.env.MOCK_PROMPT);`;
+    const script =
+      mode > 0
+        ? `console.log("mock started"); setTimeout(() => { console.log("mock done"); }, ${mode * 1000});`
+        : `console.log("mock echo: " + process.env.MOCK_PROMPT);`;
     return {
       binary: process.execPath,
       args: ['-e', script],
@@ -178,16 +228,18 @@ export function resolveBackendCommand(backendId, params) {
     };
   }
 
-  const backend = BACKENDS[backendId];
+  const backend = (BACKENDS as Record<string, BackendDefinition | undefined>)[backendId];
   if (!backend) {
-    throw new Error(`Unsupported backend "${backendId}". Supported: ${Object.keys(BACKENDS).join(', ')}`);
+    throw new Error(
+      `Unsupported backend "${backendId}". Supported: ${Object.keys(BACKENDS).join(', ')}`,
+    );
   }
 
   const binary = resolveExecutable(backend.envVar, backend.binaryName);
   if (!binary) {
     throw new Error(
       `Backend "${backendId}" binary ("${backend.binaryName}") was not found. ` +
-      `Install it or set ${backend.envVar} to its absolute path.`
+        `Install it or set ${backend.envVar} to its absolute path.`,
     );
   }
 

@@ -3,8 +3,20 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
-import { resolveBackendCommand, resolveExecutable } from './backends.mjs';
-import { CodexAppServerClient, formatThreadUri, normalizeThreadId } from './codex-app-server.mjs';
+import type { ChildProcess } from 'node:child_process';
+import { resolveBackendCommand, resolveExecutable } from './backends.ts';
+import {
+  CodexAppServerClient,
+  formatThreadUri,
+  normalizeThreadId,
+} from './codex-app-server.ts';
+import type {
+  InterruptThreadOptions,
+  ListThreadsOptions,
+  ManageThreadOptions,
+  ReadThreadOptions,
+  SteerThreadOptions,
+} from './codex-app-server.ts';
 
 const STATE_ROOT = process.env.OPL_BRIDGE_STATE_DIR || '/tmp/opl-gemini-companion';
 const JOBS_DIR = path.join(STATE_ROOT, 'jobs');
@@ -13,26 +25,109 @@ const DEFAULT_MAX_CONCURRENT = 32;
 const DEFAULT_MAX_HISTORY = 200;
 const DEFAULT_CODEX_IDLE_TIMEOUT_MS = 120_000;
 
-function envPositiveInt(name, fallback) {
+export interface GitSummary {
+  status_short: string;
+  diff_stat: string;
+}
+
+export type JobStatus = 'running' | 'completed' | 'failed' | 'cancelled' | 'timed_out' | 'interrupted';
+
+export interface JobRecord {
+  id: string;
+  backend: string;
+  transport: 'codex_app_server' | 'cli_subprocess';
+  workdir: string;
+  prompt_preview: string;
+  sandbox: string | null;
+  model: string | null;
+  reasoning_effort: string | null;
+  profile: string | null;
+  thread_id: string | null;
+  thread_uri: string | null;
+  turn_id: string | null;
+  status: JobStatus;
+  pid: number | null;
+  exit_code: number | null;
+  signal: NodeJS.Signals | null;
+  started_at: string;
+  finished_at: string | null;
+  log_path: string;
+  meta_path: string;
+  git_summary: GitSummary | null;
+  error: string | null;
+}
+
+export interface JobPublicView {
+  id: string;
+  backend: string;
+  transport: string;
+  status: JobStatus;
+  workdir: string;
+  sandbox: string | null;
+  model: string | null;
+  reasoning_effort: string | null;
+  thread_id: string | null;
+  thread_uri: string | null;
+  turn_id: string | null;
+  pid: number | null;
+  exit_code: number | null;
+  elapsed_sec: number;
+  started_at: string;
+  finished_at: string | null;
+  git_summary: GitSummary | null;
+  error: string | null;
+  note?: string;
+}
+
+export interface StartJobOptions {
+  backend: string;
+  workdir: string;
+  prompt: string;
+  sandbox?: string;
+  model?: string;
+  reasoningEffort?: string;
+  threadId?: string;
+  profile?: string;
+  extraArgs?: string[];
+  timeoutSec?: number;
+}
+
+export interface JobOutputResult {
+  id: string;
+  status: JobStatus;
+  thread_id: string | null;
+  thread_uri: string | null;
+  turn_id: string | null;
+  log_path: string;
+  output: string;
+  git_summary?: GitSummary | null;
+}
+
+interface AppServerRunnerState {
+  client: CodexAppServerClient;
+  interrupt: (() => Promise<void>) | null;
+}
+
+function envPositiveInt(name: string, fallback: number): number {
   const raw = Number(process.env[name]);
   return Number.isInteger(raw) && raw > 0 ? raw : fallback;
 }
 
-function ensureJobsDir() {
+function ensureJobsDir(): void {
   fs.mkdirSync(JOBS_DIR, { recursive: true });
 }
 
-function isPidAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
+function isPidAlive(pid: number | null): boolean {
+  if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) return false;
   try {
     process.kill(pid, 0);
     return true;
   } catch (err) {
-    return err?.code === 'EPERM';
+    return (err as NodeJS.ErrnoException)?.code === 'EPERM';
   }
 }
 
-function safeGitSummary(workdir) {
+function safeGitSummary(workdir: string): GitSummary | null {
   try {
     const inside = execFileSync('/usr/bin/git', ['-C', workdir, 'rev-parse', '--is-inside-work-tree'], {
       encoding: 'utf8',
@@ -63,6 +158,15 @@ function safeGitSummary(workdir) {
 }
 
 export class JobManager {
+  maxConcurrent: number;
+  maxHistory: number;
+  codexIdleTimeoutMs: number;
+  jobs: Map<string, JobRecord>;
+  children: Map<string, ChildProcess>;
+  appServerRunners: Map<string, AppServerRunnerState>;
+  timers: Map<string, ReturnType<typeof setTimeout>>;
+  sharedCodexClient: CodexAppServerClient | null;
+
   constructor() {
     ensureJobsDir();
     this.maxConcurrent = envPositiveInt('OPL_BRIDGE_MAX_CONCURRENT', DEFAULT_MAX_CONCURRENT);
@@ -80,8 +184,8 @@ export class JobManager {
     this._pruneHistory();
   }
 
-  _loadPersistedJobs() {
-    let files = [];
+  _loadPersistedJobs(): void {
+    let files: string[] = [];
     try {
       files = fs.readdirSync(JOBS_DIR).filter((name) => name.endsWith('.json'));
     } catch {
@@ -90,7 +194,7 @@ export class JobManager {
     for (const file of files) {
       try {
         const raw = fs.readFileSync(path.join(JOBS_DIR, file), 'utf8');
-        const job = JSON.parse(raw);
+        const job = JSON.parse(raw) as JobRecord;
         if (!job?.id) continue;
         if (job.status === 'running' && !isPidAlive(job.pid)) {
           job.status = 'interrupted';
@@ -105,7 +209,7 @@ export class JobManager {
     }
   }
 
-  _pruneHistory() {
+  _pruneHistory(): void {
     const finished = [...this.jobs.values()]
       .filter((j) => j.status !== 'running')
       .sort((a, b) => (a.started_at < b.started_at ? 1 : -1));
@@ -125,7 +229,7 @@ export class JobManager {
     }
   }
 
-  _runningCount() {
+  _runningCount(): number {
     let count = 0;
     for (const job of this.jobs.values()) {
       if (job.status === 'running') count += 1;
@@ -133,14 +237,14 @@ export class JobManager {
     return count;
   }
 
-  _getChildEnv() {
+  _getChildEnv(): NodeJS.ProcessEnv {
     return {
       ...process.env,
       PATH: `/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:${process.env.PATH || ''}`,
     };
   }
 
-  _getSharedCodexClient(childEnv) {
+  _getSharedCodexClient(childEnv?: NodeJS.ProcessEnv): CodexAppServerClient {
     if (this.sharedCodexClient) return this.sharedCodexClient;
     const binary = resolveExecutable('CODEX_BIN', 'codex');
     if (!binary) {
@@ -162,10 +266,10 @@ export class JobManager {
     return this.sharedCodexClient;
   }
 
-  async listCodexThreads(options = {}) {
+  async listCodexThreads(options: ListThreadsOptions = {}) {
     const client = this._getSharedCodexClient();
     const result = await client.listThreads(options);
-    const activeByThread = new Map();
+    const activeByThread = new Map<string, string>();
     for (const job of this.jobs.values()) {
       if (job.status === 'running' && job.thread_id) {
         activeByThread.set(job.thread_id, job.id);
@@ -175,12 +279,12 @@ export class JobManager {
       ...result,
       threads: result.threads.map((t) => ({
         ...t,
-        active_bridge_job_id: activeByThread.get(t.thread_id) ?? null,
+        active_bridge_job_id: t.thread_id ? (activeByThread.get(t.thread_id) ?? null) : null,
       })),
     };
   }
 
-  async readCodexThread(threadId, options = {}) {
+  async readCodexThread(threadId: string, options: ReadThreadOptions = {}) {
     const client = this._getSharedCodexClient();
     const result = await client.readThread(threadId, options);
     const normalized = result.thread?.thread_id || normalizeThreadId(threadId);
@@ -195,7 +299,10 @@ export class JobManager {
     };
   }
 
-  async steerCodexThread(threadId, { prompt, expectedTurnId } = {}) {
+  async steerCodexThread(
+    threadId: string,
+    { prompt, expectedTurnId }: SteerThreadOptions = {},
+  ) {
     const client = this._getSharedCodexClient();
     const normalized = normalizeThreadId(threadId);
     let resolvedTurnId = expectedTurnId || null;
@@ -208,7 +315,7 @@ export class JobManager {
     return client.steerThread(threadId, { prompt, expectedTurnId: resolvedTurnId });
   }
 
-  async interruptCodexThread(threadId, { turnId } = {}) {
+  async interruptCodexThread(threadId: string, { turnId }: InterruptThreadOptions = {}) {
     const client = this._getSharedCodexClient();
     const normalized = normalizeThreadId(threadId);
     const runningJob = normalized
@@ -228,7 +335,11 @@ export class JobManager {
     };
   }
 
-  async manageCodexThread(action, threadId, options = {}) {
+  async manageCodexThread(
+    action: string,
+    threadId: string,
+    options: ManageThreadOptions = {},
+  ) {
     const client = this._getSharedCodexClient();
     return client.manageThread(action, threadId, options);
   }
@@ -244,7 +355,7 @@ export class JobManager {
     profile,
     extraArgs,
     timeoutSec = 900,
-  }) {
+  }: StartJobOptions): JobPublicView {
     if (!workdir || !path.isAbsolute(workdir)) {
       throw new Error('workdir must be an absolute path.');
     }
@@ -268,7 +379,7 @@ export class JobManager {
     const metaPath = path.join(JOBS_DIR, `${id}.json`);
     const normalizedThreadId = normalizeThreadId(threadId);
 
-    const job = {
+    const job: JobRecord = {
       id,
       backend,
       transport: useCodexAppServer ? 'codex_app_server' : 'cli_subprocess',
@@ -277,7 +388,8 @@ export class JobManager {
       sandbox: sandbox || (backend === 'codex' ? 'workspace-write' : null),
       model: model || null,
       reasoning_effort: reasoningEffort || null,
-      profile: profile || (backend === 'dsh' ? process.env.OPL_DSH_AGENT_PROFILE || 'headless' : null),
+      profile:
+        profile || (backend === 'dsh' ? process.env.OPL_DSH_AGENT_PROFILE || 'headless' : null),
       thread_id: normalizedThreadId,
       thread_uri: formatThreadUri(normalizedThreadId),
       turn_id: null,
@@ -293,10 +405,7 @@ export class JobManager {
       error: null,
     };
 
-    const childEnv = {
-      ...process.env,
-      PATH: `/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:${process.env.PATH || ''}`,
-    };
+    const childEnv = this._getChildEnv();
     const effectiveTimeoutMs = Math.max(5, Math.min(Number(timeoutSec) || 900, 3600)) * 1000;
 
     if (useCodexAppServer) {
@@ -331,10 +440,10 @@ export class JobManager {
     this.children.set(id, child);
     this._persistMeta(job);
 
-    child.stdout.on('data', (chunk) => logStream.write(chunk));
-    child.stderr.on('data', (chunk) => logStream.write(chunk));
+    child.stdout?.on('data', (chunk: Buffer | string) => logStream.write(chunk));
+    child.stderr?.on('data', (chunk: Buffer | string) => logStream.write(chunk));
     if (typeof cmd.stdin === 'string') {
-      child.stdin.end(cmd.stdin);
+      child.stdin?.end(cmd.stdin);
     }
 
     const timer = setTimeout(() => {
@@ -376,11 +485,21 @@ export class JobManager {
     return this._publicView(job);
   }
 
-  _startCodexAppServerJob({ job, prompt, childEnv, effectiveTimeoutMs }) {
+  _startCodexAppServerJob({
+    job,
+    prompt,
+    childEnv,
+    effectiveTimeoutMs,
+  }: {
+    job: JobRecord;
+    prompt: string;
+    childEnv: NodeJS.ProcessEnv;
+    effectiveTimeoutMs: number;
+  }): JobPublicView {
     const client = this._getSharedCodexClient(childEnv);
     const logStream = fs.createWriteStream(job.log_path, { flags: 'a' });
 
-    const runnerState = { client, interrupt: null };
+    const runnerState: AppServerRunnerState = { client, interrupt: null };
     this.jobs.set(job.id, job);
     this.appServerRunners.set(job.id, runnerState);
     this._persistMeta(job);
@@ -427,13 +546,14 @@ export class JobManager {
         job.finished_at = new Date().toISOString();
         this._persistMeta(job);
       } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
         if (job.status === 'running') {
           job.status = 'failed';
           job.exit_code = 1;
-          job.error = err?.message || String(err);
+          job.error = message;
         }
         job.finished_at = new Date().toISOString();
-        logStream.write(`\n[opl-bridge error] ${err?.message || String(err)}\n`);
+        logStream.write(`\n[opl-bridge error] ${message}\n`);
         this._persistMeta(job);
       } finally {
         this._clearTimer(job.id);
@@ -449,7 +569,7 @@ export class JobManager {
     return this._publicView(job);
   }
 
-  getJobStatus(jobId, tailLines = 30) {
+  getJobStatus(jobId: string, tailLines = 30): JobPublicView & { output_tail: string } {
     const job = this.jobs.get(jobId);
     if (!job) {
       throw new Error(`Job not found: ${jobId}`);
@@ -460,12 +580,15 @@ export class JobManager {
     };
   }
 
-  getJobOutput(jobId, { tailLines = 200, includeGitDiff = false } = {}) {
+  getJobOutput(
+    jobId: string,
+    { tailLines = 200, includeGitDiff = false }: { tailLines?: number; includeGitDiff?: boolean } = {},
+  ): JobOutputResult {
     const job = this.jobs.get(jobId);
     if (!job) {
       throw new Error(`Job not found: ${jobId}`);
     }
-    const result = {
+    const result: JobOutputResult = {
       id: job.id,
       status: job.status,
       thread_id: job.thread_id || null,
@@ -480,14 +603,14 @@ export class JobManager {
     return result;
   }
 
-  listJobs(limit = 20) {
+  listJobs(limit = 20): JobPublicView[] {
     return [...this.jobs.values()]
       .sort((a, b) => (a.started_at < b.started_at ? 1 : -1))
       .slice(0, limit)
       .map((j) => this._publicView(j));
   }
 
-  cancelJob(jobId) {
+  cancelJob(jobId: string): JobPublicView {
     const job = this.jobs.get(jobId);
     if (!job) {
       throw new Error(`Job not found: ${jobId}`);
@@ -510,7 +633,7 @@ export class JobManager {
     return this._publicView(job);
   }
 
-  async _interruptAppServerRunner(jobId) {
+  async _interruptAppServerRunner(jobId: string): Promise<void> {
     const runner = this.appServerRunners.get(jobId);
     if (!runner) return;
     try {
@@ -520,7 +643,7 @@ export class JobManager {
     }
   }
 
-  _terminateChild(jobId, child) {
+  _terminateChild(jobId: string, child: ChildProcess): void {
     try {
       child.kill('SIGTERM');
     } catch {
@@ -538,7 +661,7 @@ export class JobManager {
     killTimer.unref();
   }
 
-  _clearTimer(jobId) {
+  _clearTimer(jobId: string): void {
     const t = this.timers.get(jobId);
     if (t) {
       clearTimeout(t);
@@ -546,8 +669,8 @@ export class JobManager {
     }
   }
 
-  _readTail(logPath, maxLines, maxBytes = TAIL_MAX_BYTES) {
-    let fd = null;
+  _readTail(logPath: string, maxLines: number, maxBytes: number = TAIL_MAX_BYTES): string {
+    let fd: number | null = null;
     try {
       fd = fs.openSync(logPath, 'r');
       const { size } = fs.fstatSync(fd);
@@ -573,7 +696,7 @@ export class JobManager {
     }
   }
 
-  _persistMeta(job) {
+  _persistMeta(job: JobRecord): void {
     try {
       fs.writeFileSync(job.meta_path, JSON.stringify(job, null, 2), 'utf8');
     } catch {
@@ -581,7 +704,7 @@ export class JobManager {
     }
   }
 
-  _publicView(job) {
+  _publicView(job: JobRecord): JobPublicView {
     const endMs = job.finished_at ? Date.parse(job.finished_at) : Date.now();
     const elapsedSec = Math.max(0, Math.round((endMs - Date.parse(job.started_at)) / 1000));
     return {

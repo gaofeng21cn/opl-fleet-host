@@ -46,7 +46,7 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate {
         } else {
             let bundlePath = Bundle.main.bundlePath
             let parent = URL(fileURLWithPath: bundlePath).deletingLastPathComponent().deletingLastPathComponent().path
-            if FileManager.default.fileExists(atPath: "\(parent)/src/agent-daemon.mjs") {
+            if FileManager.default.fileExists(atPath: "\(parent)/src/agent-daemon.ts") {
                 self.repoDir = parent
             } else {
                 self.repoDir = "\(home)/workspace/app/opl-gemini-companion"
@@ -165,7 +165,7 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate {
 
     private func startHostedDaemon() {
         guard let nodeBin = resolveNodeBinary() else { return }
-        let daemonScript = "\(repoDir)/src/agent-daemon.mjs"
+        let daemonScript = "\(repoDir)/src/agent-daemon.ts"
         guard FileManager.default.fileExists(atPath: daemonScript) else { return }
 
         try? FileManager.default.createDirectory(atPath: stateDir, withIntermediateDirectories: true)

@@ -2,16 +2,50 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
-import { getDaemonPaths } from './agent-daemon.mjs';
+import { getDaemonPaths } from './agent-daemon.ts';
+import type { DaemonMeta, DaemonPaths, DaemonRpcResponse } from './agent-daemon.ts';
 
 const DEFAULT_TIMEOUT_MS = 60_000;
 
-function readDaemonContext(stateRoot) {
+export interface DaemonRequestOptions {
+  stateRoot?: string;
+  timeoutMs?: number;
+  forceTransport?: string;
+}
+
+export type DaemonRequestResult =
+  | {
+      unavailable?: false;
+      response: DaemonRpcResponse;
+      transport: 'unix_socket' | 'file_ipc';
+      daemonPid: number;
+    }
+  | {
+      unavailable: true;
+      error: string;
+    };
+
+export interface DaemonPingResult {
+  running: boolean;
+  transport: 'unix_socket' | 'file_ipc' | null;
+  pid: number | null;
+  version?: string | null;
+  started_at?: string | null;
+  error?: string | null;
+}
+
+interface DaemonContext {
+  paths: DaemonPaths;
+  meta: DaemonMeta;
+  token: string;
+}
+
+function readDaemonContext(stateRoot: string): DaemonContext | null {
   const paths = getDaemonPaths(stateRoot);
-  let meta;
-  let token;
+  let meta: DaemonMeta;
+  let token: string;
   try {
-    meta = JSON.parse(fs.readFileSync(paths.metaPath, 'utf8'));
+    meta = JSON.parse(fs.readFileSync(paths.metaPath, 'utf8')) as DaemonMeta;
     token = fs.readFileSync(paths.tokenPath, 'utf8').trim();
   } catch {
     return null;
@@ -20,13 +54,17 @@ function readDaemonContext(stateRoot) {
   return { paths, meta, token };
 }
 
-function sendViaUnixSocket(socketPath, payload, timeoutMs) {
+function sendViaUnixSocket(
+  socketPath: string,
+  payload: Record<string, unknown>,
+  timeoutMs: number,
+): Promise<DaemonRpcResponse> {
   return new Promise((resolve, reject) => {
     const conn = net.createConnection({ path: socketPath });
     let settled = false;
     let buf = '';
 
-    const finish = (err, value) => {
+    const finish = (err: Error | null, value?: DaemonRpcResponse) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
@@ -36,7 +74,7 @@ function sendViaUnixSocket(socketPath, payload, timeoutMs) {
         // ignore
       }
       if (err) reject(err);
-      else resolve(value);
+      else resolve(value as DaemonRpcResponse);
     };
 
     const timer = setTimeout(() => {
@@ -48,15 +86,16 @@ function sendViaUnixSocket(socketPath, payload, timeoutMs) {
     conn.once('connect', () => {
       conn.write(`${JSON.stringify(payload)}\n`);
     });
-    conn.on('data', (chunk) => {
+    conn.on('data', (chunk: string) => {
       buf += chunk;
       const idx = buf.indexOf('\n');
       if (idx === -1) return;
       const line = buf.slice(0, idx).trim();
       try {
-        finish(null, JSON.parse(line));
+        finish(null, JSON.parse(line) as DaemonRpcResponse);
       } catch (err) {
-        finish(new Error(`Invalid JSON from daemon socket: ${err.message}`));
+        const message = err instanceof Error ? err.message : String(err);
+        finish(new Error(`Invalid JSON from daemon socket: ${message}`));
       }
     });
     conn.once('end', () => {
@@ -67,7 +106,11 @@ function sendViaUnixSocket(socketPath, payload, timeoutMs) {
   });
 }
 
-function sendViaFileIpc(paths, payload, timeoutMs) {
+function sendViaFileIpc(
+  paths: DaemonPaths,
+  payload: Record<string, unknown>,
+  timeoutMs: number,
+): Promise<DaemonRpcResponse> {
   return new Promise((resolve, reject) => {
     const reqId = `${Date.now().toString(36)}_${crypto.randomBytes(6).toString('hex')}`;
     const filename = `${reqId}.json`;
@@ -101,7 +144,7 @@ function sendViaFileIpc(paths, payload, timeoutMs) {
       if (fs.existsSync(resPath)) {
         try {
           const raw = fs.readFileSync(resPath, 'utf8');
-          const parsed = JSON.parse(raw);
+          const parsed = JSON.parse(raw) as DaemonRpcResponse;
           settled = true;
           clearInterval(timer);
           cleanup();
@@ -125,13 +168,13 @@ function sendViaFileIpc(paths, payload, timeoutMs) {
 }
 
 export async function requestDaemon(
-  payload,
+  payload: Record<string, unknown>,
   {
     stateRoot = process.env.OPL_BRIDGE_STATE_DIR || '/tmp/opl-gemini-companion',
     timeoutMs = DEFAULT_TIMEOUT_MS,
     forceTransport = process.env.OPL_DAEMON_TRANSPORT || 'auto',
-  } = {},
-) {
+  }: DaemonRequestOptions = {},
+): Promise<DaemonRequestResult | null> {
   const ctx = readDaemonContext(stateRoot);
   if (!ctx) return null;
 
@@ -143,14 +186,14 @@ export async function requestDaemon(
 
   const tryUnix = forceTransport === 'auto' || forceTransport === 'unix_socket';
   const tryFile = forceTransport === 'auto' || forceTransport === 'file_ipc';
-  let lastError = null;
+  let lastError: Error | null = null;
 
   if (tryUnix && ctx.meta.socket_path) {
     try {
       const response = await sendViaUnixSocket(ctx.meta.socket_path, fullPayload, timeoutMs);
       return { response, transport: 'unix_socket', daemonPid: ctx.meta.pid };
     } catch (err) {
-      lastError = err;
+      lastError = err instanceof Error ? err : new Error(String(err));
       // Fall through to file IPC when socket is blocked by sandbox (EPERM/EACCES) or unavailable
     }
   }
@@ -160,7 +203,7 @@ export async function requestDaemon(
       const response = await sendViaFileIpc(ctx.paths, fullPayload, timeoutMs);
       return { response, transport: 'file_ipc', daemonPid: ctx.meta.pid };
     } catch (err) {
-      lastError = err;
+      lastError = err instanceof Error ? err : new Error(String(err));
     }
   }
 
@@ -170,21 +213,29 @@ export async function requestDaemon(
   return null;
 }
 
-export async function pingDaemon(options = {}) {
-  const res = await requestDaemon({ action: 'ping' }, { ...options, timeoutMs: options.timeoutMs ?? 2000 });
+export async function pingDaemon(options: DaemonRequestOptions = {}): Promise<DaemonPingResult> {
+  const res = await requestDaemon(
+    { action: 'ping' },
+    { ...options, timeoutMs: options.timeoutMs ?? 2000 },
+  );
   if (!res || res.unavailable || !res.response?.ok) {
     return {
       running: false,
       transport: null,
       pid: null,
-      error: res?.error || res?.response?.error || null,
+      error: res?.unavailable ? res.error : (res?.response?.error ?? null),
     };
   }
+  const pingResult = (res.response.result ?? {}) as {
+    pid?: number;
+    version?: string;
+    started_at?: string;
+  };
   return {
     running: true,
     transport: res.transport,
-    pid: res.response.result?.pid ?? res.daemonPid ?? null,
-    version: res.response.result?.version ?? null,
-    started_at: res.response.result?.started_at ?? null,
+    pid: pingResult.pid ?? res.daemonPid ?? null,
+    version: pingResult.version ?? null,
+    started_at: pingResult.started_at ?? null,
   };
 }

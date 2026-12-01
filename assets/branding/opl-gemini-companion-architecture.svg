@@ -1,0 +1,111 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 640" width="1200" height="640" role="img" aria-label="OPL Gemini Companion 中文架构示意图">
+  <defs>
+    <marker id="arrowNavy" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#0F294A" />
+    </marker>
+    <marker id="arrowTeal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#0D9488" />
+    </marker>
+    <filter id="cardShadow" x="-4%" y="-6%" width="108%" height="116%">
+      <feDropShadow dx="0" dy="4" stdDeviation="5" flood-color="#0F294A" flood-opacity="0.08" />
+    </filter>
+  </defs>
+
+  <!-- Clean White Canvas -->
+  <rect width="1200" height="640" rx="20" fill="#FFFFFF" />
+
+  <!-- Header -->
+  <g transform="translate(600, 58)" text-anchor="middle">
+    <!-- Sparkles -->
+    <path d="M -255 -16 L -250 -4 L -238 1 L -250 6 L -255 18 L -260 6 L -272 1 L -260 -4 Z" fill="#14B8A6" />
+    <path d="M 255 -16 L 260 -4 L 272 1 L 260 6 L 255 18 L 250 6 L 238 1 L 250 -4 Z" fill="#2563EB" />
+    <text y="6" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Segoe UI', sans-serif" font-size="38" font-weight="800" fill="#0F294A" letter-spacing="1.5">OPL GEMINI COMPANION</text>
+    <text y="42" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Segoe UI', sans-serif" font-size="20" font-weight="600" fill="#334155">Gemini for Mac 的桌面操控与多引擎派活伴侣</text>
+    <line x1="-220" y1="54" x2="220" y2="54" stroke="#2563EB" stroke-width="4" stroke-linecap="round" />
+  </g>
+
+  <!-- Left Card: Gemini for Mac -->
+  <g transform="translate(44, 218)" filter="url(#cardShadow)">
+    <rect width="210" height="194" rx="18" fill="#F8FAFC" stroke="#0F294A" stroke-width="3" />
+    <!-- Laptop Icon -->
+    <rect x="65" y="28" width="80" height="52" rx="7" fill="#E0F2FE" stroke="#0F294A" stroke-width="3" />
+    <path d="M 105 40 L 109 50 L 119 54 L 109 58 L 105 68 L 101 58 L 91 54 L 101 50 Z" fill="#2563EB" />
+    <path d="M 52 84 H 158 L 164 92 H 46 Z" fill="#CBD5E1" stroke="#0F294A" stroke-width="2.5" stroke-linejoin="round" />
+    <text x="105" y="132" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="22" font-weight="800" fill="#0F294A">Gemini for Mac</text>
+    <text x="105" y="160" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="15" font-weight="600" fill="#475569">Task Mode · 沙盒内运行</text>
+  </g>
+
+  <!-- Branch Arrows from Gemini for Mac -->
+  <path d="M 254 315 C 292 315, 290 218, 326 218" fill="none" stroke="#0F294A" stroke-width="3.2" marker-end="url(#arrowNavy)" />
+  <path d="M 254 315 C 292 315, 290 388, 326 388" fill="none" stroke="#0F294A" stroke-width="3.2" marker-end="url(#arrowNavy)" />
+
+  <!-- Top Path Card 1: OPL Desktop Control -->
+  <g transform="translate(334, 156)" filter="url(#cardShadow)">
+    <rect width="290" height="122" rx="16" fill="#FFFFFF" stroke="#0F294A" stroke-width="3" />
+    <rect x="0" y="0" width="290" height="10" rx="5" fill="#14B8A6" />
+    <text x="22" y="48" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="21" font-weight="800" fill="#0F294A">OPL Desktop Control</text>
+    <text x="22" y="76" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="14.5" font-weight="600" fill="#0D9488">Local MCP #1 · 桌面与浏览器</text>
+    <text x="22" y="102" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="13.5" fill="#475569">desktop-mcp-proxy.ts 补齐安全注解</text>
+  </g>
+
+  <!-- Arrow Top 1 -> Top 2 -->
+  <path d="M 624 217 L 700 217" fill="none" stroke="#0F294A" stroke-width="3.2" marker-end="url(#arrowNavy)" />
+
+  <!-- Top Path Card 2: Cua Driver / DSH -->
+  <g transform="translate(708, 156)" filter="url(#cardShadow)">
+    <rect width="448" height="122" rx="16" fill="#F0FDFA" stroke="#0F294A" stroke-width="3" />
+    <text x="24" y="48" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="22" font-weight="800" fill="#0F294A">Cua Driver / DSH 桌面驱动</text>
+    <text x="24" y="78" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="15" font-weight="600" fill="#0F766E">后台 macOS App 操控（不抢焦点）· 无插件 CDP 浏览器</text>
+    <text x="24" y="104" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="13.5" fill="#475569">优先直连 cua-driver，未安装时自动回退 dsh --profile cua-mcp</text>
+  </g>
+
+  <!-- Bottom Path Card 1: OPL Agent Runner -->
+  <g transform="translate(334, 324)" filter="url(#cardShadow)">
+    <rect width="246" height="128" rx="16" fill="#FFFFFF" stroke="#0F294A" stroke-width="3" />
+    <rect x="0" y="0" width="246" height="10" rx="5" fill="#2563EB" />
+    <text x="20" y="48" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="21" font-weight="800" fill="#0F294A">OPL Agent Runner</text>
+    <text x="20" y="76" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="14.5" font-weight="600" fill="#2563EB">Local MCP #2 · 多引擎派活</text>
+    <text x="20" y="104" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="13.5" fill="#475569">11 个非破坏性工具 · 异步派活</text>
+  </g>
+
+  <!-- Arrow Bottom 1 -> Host Daemon -->
+  <path d="M 580 388 L 698 388" fill="none" stroke="#0F294A" stroke-width="3.2" marker-end="url(#arrowNavy)" />
+  <text x="639" y="372" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="12.5" font-weight="700" fill="#1E3A8A">Unix Socket /</text>
+  <text x="639" y="408" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="12.5" font-weight="700" fill="#1E3A8A">文件队列 IPC</text>
+
+  <!-- Bottom Path Card 2: Host Daemon -->
+  <g transform="translate(706, 324)" filter="url(#cardShadow)">
+    <rect width="208" height="128" rx="16" fill="#EFF6FF" stroke="#0F294A" stroke-width="3" />
+    <text x="104" y="44" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="20" font-weight="800" fill="#0F294A">宿主机守护进程</text>
+    <text x="104" y="72" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13.5" font-weight="700" fill="#2563EB">opl-agent-daemon</text>
+    <text x="104" y="96" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="13.5" fill="#334155">64 位令牌鉴权 · 目录白名单</text>
+    <text x="104" y="116" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="12.5" fill="#64748B">绕开沙盒断网与权限隔离</text>
+  </g>
+
+  <!-- Arrow Host Daemon -> Harnesses -->
+  <path d="M 914 388 L 950 388" fill="none" stroke="#0F294A" stroke-width="3.2" marker-end="url(#arrowNavy)" />
+
+  <!-- Bottom Path Card 3: Local Harnesses -->
+  <g transform="translate(958, 314)" filter="url(#cardShadow)">
+    <rect width="198" height="148" rx="16" fill="#FFFFFF" stroke="#0F294A" stroke-width="3" />
+    <text x="99" y="38" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="18.5" font-weight="800" fill="#0F294A">本地多引擎执行</text>
+    <text x="99" y="66" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="700" fill="#0F294A">Codex app-server</text>
+    <text x="99" y="88" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="600" fill="#334155">DSH · Claude · Agy</text>
+    <rect x="16" y="102" width="166" height="32" rx="8" fill="#DBEAFE" stroke="#2563EB" stroke-width="1.8" />
+    <text x="99" y="123" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="13.5" font-weight="700" fill="#1D4ED8">OPL Gateway 凭据路由</text>
+  </g>
+
+  <!-- Bottom Companion App Bar -->
+  <g transform="translate(334, 496)" filter="url(#cardShadow)">
+    <rect width="580" height="76" rx="38" fill="#E0F2FE" stroke="#0F294A" stroke-width="3" />
+    <text x="290" y="34" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="20" font-weight="800" fill="#0F294A">Gemini Companion.app（macOS 状态栏常驻）</text>
+    <text x="290" y="58" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="14.5" font-weight="600" fill="#1E3A8A">统一托管守护进程 · 继承完全磁盘访问权限 · 监控桌面驱动 · 一键启停</text>
+  </g>
+
+  <!-- Dashed Monitoring Arrows from Companion App -->
+  <path d="M 810 496 L 810 458" fill="none" stroke="#0D9488" stroke-width="2.8" stroke-dasharray="6 5" marker-end="url(#arrowTeal)" />
+  <path d="M 914 534 L 934 534 L 934 284" fill="none" stroke="#0D9488" stroke-width="2.8" stroke-dasharray="6 5" marker-end="url(#arrowTeal)" />
+
+  <!-- Footer Tagline -->
+  <text x="600" y="612" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="16" font-weight="700" fill="#334155">零运行时依赖 · TypeScript 原生执行 · 沙盒与宿主机清晰隔离</text>
+</svg>

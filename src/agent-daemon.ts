@@ -3,12 +3,64 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { JobManager } from './job-store.mjs';
-import { executeRunnerTool } from './runner-core.mjs';
+import { JobManager } from './job-store.ts';
+import { executeRunnerTool } from './runner-core.ts';
+import type { RunnerToolArgs } from './runner-core.ts';
 
 const DAEMON_VERSION = '0.2.0';
 
-export function getDaemonPaths(stateRoot = process.env.OPL_BRIDGE_STATE_DIR || '/tmp/opl-gemini-companion') {
+export interface DaemonPaths {
+  stateRoot: string;
+  socketPath: string;
+  tokenPath: string;
+  metaPath: string;
+  ipcDir: string;
+  ipcReqDir: string;
+  ipcResDir: string;
+}
+
+export interface DaemonMeta {
+  pid: number;
+  version: string;
+  started_at: string;
+  socket_path: string | null;
+  ipc_dir: string | null;
+  allowed_roots: string | null;
+}
+
+export interface DaemonRpcRequest {
+  id?: string | number | null;
+  token?: string;
+  action?: string;
+  name?: string;
+  args?: RunnerToolArgs;
+}
+
+export interface DaemonRpcResponse {
+  id: string | number | null;
+  ok: boolean;
+  result?: unknown;
+  error?: string;
+}
+
+export interface StartDaemonOptions {
+  stateRoot?: string;
+  enableUnixSocket?: boolean;
+  enableFileIpc?: boolean;
+  ipcPollMs?: number;
+}
+
+export interface RunningDaemon {
+  meta: DaemonMeta;
+  paths: DaemonPaths;
+  token: string;
+  jobManager: JobManager;
+  stop: () => Promise<void>;
+}
+
+export function getDaemonPaths(
+  stateRoot: string = process.env.OPL_BRIDGE_STATE_DIR || '/tmp/opl-gemini-companion',
+): DaemonPaths {
   const ipcDir = path.join(stateRoot, 'ipc');
   return {
     stateRoot,
@@ -21,7 +73,7 @@ export function getDaemonPaths(stateRoot = process.env.OPL_BRIDGE_STATE_DIR || '
   };
 }
 
-function ensureToken(tokenPath) {
+function ensureToken(tokenPath: string): string {
   try {
     const existing = fs.readFileSync(tokenPath, 'utf8').trim();
     if (existing.length >= 32) return existing;
@@ -38,7 +90,7 @@ function ensureToken(tokenPath) {
   return token;
 }
 
-function safeTokenEqual(provided, expected) {
+function safeTokenEqual(provided: unknown, expected: string): boolean {
   if (typeof provided !== 'string' || typeof expected !== 'string') return false;
   const a = Buffer.from(provided);
   const b = Buffer.from(expected);
@@ -46,7 +98,7 @@ function safeTokenEqual(provided, expected) {
   return crypto.timingSafeEqual(a, b);
 }
 
-function atomicWriteJson(targetPath, data) {
+function atomicWriteJson(targetPath: string, data: unknown): void {
   const tmpPath = `${targetPath}.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
   fs.writeFileSync(tmpPath, JSON.stringify(data), { mode: 0o600 });
   fs.renameSync(tmpPath, targetPath);
@@ -57,7 +109,7 @@ export async function startAgentDaemon({
   enableUnixSocket = process.env.OPL_DAEMON_DISABLE_UNIX_SOCKET !== '1',
   enableFileIpc = process.env.OPL_DAEMON_DISABLE_FILE_IPC !== '1',
   ipcPollMs = 40,
-} = {}) {
+}: StartDaemonOptions = {}): Promise<RunningDaemon> {
   const paths = getDaemonPaths(stateRoot);
   fs.mkdirSync(paths.stateRoot, { recursive: true, mode: 0o700 });
   fs.mkdirSync(paths.ipcReqDir, { recursive: true, mode: 0o700 });
@@ -67,7 +119,7 @@ export async function startAgentDaemon({
   const jobManager = new JobManager();
   const startedAt = new Date().toISOString();
 
-  async function handleRpc(req) {
+  async function handleRpc(req: DaemonRpcRequest): Promise<DaemonRpcResponse> {
     if (!req || typeof req !== 'object') {
       return { id: null, ok: false, error: 'Invalid request payload.' };
     }
@@ -89,16 +141,17 @@ export async function startAgentDaemon({
     }
     if (req.action === 'tool') {
       try {
-        const result = await executeRunnerTool(jobManager, req.name, req.args || {});
+        const result = await executeRunnerTool(jobManager, String(req.name || ''), req.args || {});
         return { id: req.id ?? null, ok: true, result };
       } catch (err) {
-        return { id: req.id ?? null, ok: false, error: err?.message || String(err) };
+        const message = err instanceof Error ? err.message : String(err);
+        return { id: req.id ?? null, ok: false, error: message };
       }
     }
     return { id: req.id ?? null, ok: false, error: `Unknown daemon action: ${req.action}` };
   }
 
-  let server = null;
+  let server: net.Server | null = null;
   let socketActive = false;
   if (enableUnixSocket) {
     try {
@@ -106,20 +159,20 @@ export async function startAgentDaemon({
     } catch {
       // ignore
     }
-    server = net.createServer((conn) => {
+    const unixServer = net.createServer((conn) => {
       conn.setEncoding('utf8');
       let buf = '';
-      conn.on('data', (chunk) => {
+      conn.on('data', (chunk: string) => {
         buf += chunk;
-        let idx;
+        let idx: number;
         while ((idx = buf.indexOf('\n')) !== -1) {
           const line = buf.slice(0, idx).trim();
           buf = buf.slice(idx + 1);
           if (!line) continue;
           void (async () => {
-            let req;
+            let req: DaemonRpcRequest;
             try {
-              req = JSON.parse(line);
+              req = JSON.parse(line) as DaemonRpcRequest;
             } catch {
               conn.write(`${JSON.stringify({ id: null, ok: false, error: 'Invalid JSON' })}\n`);
               return;
@@ -132,12 +185,13 @@ export async function startAgentDaemon({
         }
       });
     });
+    server = unixServer;
 
     try {
-      await new Promise((resolve, reject) => {
-        server.once('error', reject);
-        server.listen(paths.socketPath, () => {
-          server.off('error', reject);
+      await new Promise<void>((resolve, reject) => {
+        unixServer.once('error', reject);
+        unixServer.listen(paths.socketPath, () => {
+          unixServer.off('error', reject);
           resolve();
         });
       });
@@ -149,21 +203,22 @@ export async function startAgentDaemon({
       socketActive = true;
     } catch (err) {
       server = null;
-      if (!enableFileIpc || (err?.code !== 'EPERM' && err?.code !== 'EACCES')) {
+      const errCode = (err as NodeJS.ErrnoException)?.code;
+      if (!enableFileIpc || (errCode !== 'EPERM' && errCode !== 'EACCES')) {
         throw err;
       }
       process.stderr.write(
-        `[opl-agent-daemon] Unix socket unavailable (${err.code}); running in file-queue IPC mode.\n`,
+        `[opl-agent-daemon] Unix socket unavailable (${errCode}); running in file-queue IPC mode.\n`,
       );
     }
   }
 
-  const inflightFiles = new Set();
-  let ipcWatcher = null;
-  let ipcTimer = null;
+  const inflightFiles = new Set<string>();
+  let ipcWatcher: fs.FSWatcher | null = null;
+  let ipcTimer: ReturnType<typeof setInterval> | null = null;
 
   const scanFileQueue = () => {
-    let entries;
+    let entries: string[];
     try {
       entries = fs.readdirSync(paths.ipcReqDir);
     } catch {
@@ -182,9 +237,9 @@ export async function startAgentDaemon({
           } catch {
             // ignore
           }
-          let req;
+          let req: DaemonRpcRequest;
           try {
-            req = JSON.parse(raw);
+            req = JSON.parse(raw) as DaemonRpcRequest;
           } catch {
             atomicWriteJson(resPath, { id: null, ok: false, error: 'Invalid JSON' });
             return;
@@ -216,7 +271,7 @@ export async function startAgentDaemon({
     scanFileQueue();
   }
 
-  const meta = {
+  const meta: DaemonMeta = {
     pid: process.pid,
     version: DAEMON_VERSION,
     started_at: startedAt,
@@ -227,7 +282,7 @@ export async function startAgentDaemon({
   atomicWriteJson(paths.metaPath, meta);
 
   let closed = false;
-  async function stop() {
+  async function stop(): Promise<void> {
     if (closed) return;
     closed = true;
     if (ipcTimer) clearInterval(ipcTimer);
@@ -239,7 +294,8 @@ export async function startAgentDaemon({
       }
     }
     if (server) {
-      await new Promise((resolve) => server.close(() => resolve()));
+      const closingServer = server;
+      await new Promise<void>((resolve) => closingServer.close(() => resolve()));
     }
     try {
       await jobManager.sharedCodexClient?.close?.();
@@ -270,7 +326,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     `[opl-agent-daemon] listening pid=${daemon.meta.pid} socket=${daemon.meta.socket_path || 'disabled'} ipc=${daemon.meta.ipc_dir || 'disabled'}\n`,
   );
 
-  const shutdown = async (signal) => {
+  const shutdown = async (signal: string) => {
     process.stderr.write(`[opl-agent-daemon] received ${signal}, shutting down...\n`);
     await daemon.stop();
     process.exit(0);

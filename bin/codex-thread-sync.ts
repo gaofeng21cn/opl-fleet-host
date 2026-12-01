@@ -1,11 +1,26 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
 import path from 'node:path';
-import { resolveExecutable } from '../src/backends.mjs';
-import { CodexAppServerClient, formatThreadUri, normalizeThreadId } from '../src/codex-app-server.mjs';
+import { resolveExecutable } from '../src/backends.ts';
+import {
+  CodexAppServerClient,
+  formatThreadUri,
+  normalizeThreadId,
+} from '../src/codex-app-server.ts';
 
-function parseArgs(argv) {
-  const opts = {
+interface CliOptions {
+  thread: string | null;
+  cwd: string;
+  model: string | null;
+  effort: string | null;
+  sandbox: string;
+  message: string | null;
+  messageFile: string | null;
+  wait: boolean;
+}
+
+function parseArgs(argv: string[]): CliOptions {
+  const opts: CliOptions = {
     thread: null,
     cwd: process.cwd(),
     model: null,
@@ -29,14 +44,16 @@ function parseArgs(argv) {
   return opts;
 }
 
-async function main() {
+async function main(): Promise<void> {
   const opts = parseArgs(process.argv.slice(2));
   const prompt = opts.messageFile
     ? fs.readFileSync(path.resolve(opts.messageFile), 'utf8').trim()
     : (opts.message || '').trim();
 
   if (!prompt) {
-    console.error('Usage: codex-thread-sync.mjs --thread <id|codex://threads/id> --cwd <dir> (--message <text> | --message-file <path>)');
+    console.error(
+      'Usage: codex-thread-sync.ts --thread <id|codex://threads/id> --cwd <dir> (--message <text> | --message-file <path>)',
+    );
     process.exit(2);
   }
 
@@ -46,7 +63,7 @@ async function main() {
     process.exit(1);
   }
 
-  const env = {
+  const env: NodeJS.ProcessEnv = {
     ...process.env,
     PATH: `/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:${process.env.PATH || ''}`,
   };
@@ -73,29 +90,41 @@ async function main() {
     });
 
     if (!opts.wait) {
-      console.log(JSON.stringify({
-        thread_id: run.threadId,
-        thread_uri: formatThreadUri(run.threadId),
-        turn_id: run.turnId,
-        status: 'submitted',
-      }, null, 2));
+      console.log(
+        JSON.stringify(
+          {
+            thread_id: run.threadId,
+            thread_uri: formatThreadUri(run.threadId),
+            turn_id: run.turnId,
+            status: 'submitted',
+          },
+          null,
+          2,
+        ),
+      );
       return;
     }
 
     const result = await run.completion;
-    console.log(JSON.stringify({
-      thread_id: result.threadId,
-      thread_uri: result.threadUri,
-      turn_id: result.turnId,
-      status: result.status,
-      final_message: result.finalMessage,
-    }, null, 2));
+    console.log(
+      JSON.stringify(
+        {
+          thread_id: result.threadId,
+          thread_uri: result.threadUri,
+          turn_id: result.turnId,
+          status: result.status,
+          final_message: result.finalMessage,
+        },
+        null,
+        2,
+      ),
+    );
   } finally {
     await client.close();
   }
 }
 
-main().catch((err) => {
-  console.error(err?.message || String(err));
+main().catch((err: unknown) => {
+  console.error(err instanceof Error ? err.message : String(err));
   process.exit(1);
 });

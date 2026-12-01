@@ -22,4 +22,4 @@ if [ -z "$NODE_BIN" ] || [ ! -x "$NODE_BIN" ]; then
   exit 127
 fi
 
-exec "$NODE_BIN" "$REPO_DIR/src/agent-daemon.mjs"
+exec "$NODE_BIN" "$REPO_DIR/src/agent-daemon.ts"
