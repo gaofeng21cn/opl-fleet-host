@@ -118,20 +118,21 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate {
 
     private func hasFullDiskAccess() -> Bool {
         let home = NSHomeDirectory()
-        // Standard TCC-protected files that return EPERM without Full Disk Access
-        let probes = [
+        // Use real open() probes on TCC-protected paths (access() alone can be misleading).
+        let fileProbes = [
             "\(home)/Library/Application Support/com.apple.TCC/TCC.db",
+            "/Library/Application Support/com.apple.TCC/TCC.db",
             "\(home)/Library/Safari/Bookmarks.plist",
             "\(home)/Library/Messages/chat.db",
         ]
-        for path in probes {
-            if FileManager.default.isReadableFile(atPath: path) {
-                return true
-            }
+        for path in fileProbes {
             if let handle = FileHandle(forReadingAtPath: path) {
                 try? handle.close()
                 return true
             }
+        }
+        if (try? FileManager.default.contentsOfDirectory(atPath: "\(home)/Library/Mail")) != nil {
+            return true
         }
         return false
     }
@@ -342,13 +343,12 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate {
         // 2. Disk Permission section
         let diskItem = NSMenuItem(
             title: fdaGranted
-                ? "● 磁盘权限: 完全磁盘访问已授权"
+                ? "✓ 磁盘权限: 完全磁盘访问已授权（覆盖整个 Home）"
                 : "⚠ 磁盘权限: 未授予完全磁盘访问（点击授权）",
-            action: fdaGranted ? nil : #selector(openFullDiskAccessGuide),
+            action: fdaGranted ? #selector(openFullDiskAccessSettingsDirect) : #selector(openFullDiskAccessGuide),
             keyEquivalent: ""
         )
         diskItem.target = self
-        diskItem.isEnabled = !fdaGranted
         menu.addItem(diskItem)
 
         // 3. Desktop Driver section
@@ -397,21 +397,23 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate {
 
         menu.addItem(NSMenuItem.separator())
 
-        let fdaItem = NSMenuItem(
-            title: "授予「完全磁盘访问权限」...",
-            action: #selector(openFullDiskAccessGuide),
-            keyEquivalent: "d"
-        )
-        fdaItem.target = self
-        menu.addItem(fdaItem)
+        if !fdaGranted {
+            let fdaItem = NSMenuItem(
+                title: "授予「完全磁盘访问权限」（推荐，覆盖整个 Home）...",
+                action: #selector(openFullDiskAccessGuide),
+                keyEquivalent: "d"
+            )
+            fdaItem.target = self
+            menu.addItem(fdaItem)
 
-        let foldersItem = NSMenuItem(
-            title: "申请文稿 / 下载 / 桌面目录权限",
-            action: #selector(requestStandardFolderPermissions),
-            keyEquivalent: ""
-        )
-        foldersItem.target = self
-        menu.addItem(foldersItem)
+            let foldersItem = NSMenuItem(
+                title: "仅申请 Home 受保护目录权限（文稿 / 下载 / 桌面）",
+                action: #selector(requestStandardFolderPermissions),
+                keyEquivalent: ""
+            )
+            foldersItem.target = self
+            menu.addItem(foldersItem)
+        }
 
         switch desktopDriver {
         case .cuaDriver:
@@ -469,6 +471,12 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate {
         promptForFullDiskAccess(interactive: true)
     }
 
+    @objc private func openFullDiskAccessSettingsDirect() {
+        let fdaUrl = URL(string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_AllFiles")
+            ?? URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")!
+        NSWorkspace.shared.open(fdaUrl)
+    }
+
     private func promptForFullDiskAccess(interactive: Bool) {
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
@@ -479,25 +487,23 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate {
         alert.informativeText = """
         Gemini Companion 直接托管后台守护进程（opl-agent-daemon），其派生的 Codex / DSH / Claude / Git 会自动继承本 App 的磁盘权限，并受目录白名单（\(allowedRoots)）保护。
 
-        由于 macOS 系统限制，完全磁盘访问权限需在系统设置中手动勾选：
-        1. 点击「打开完全磁盘访问设置」；
-        2. 在列表中开启「Gemini Companion」（如未出现，可点击「在访达中显示 App」后拖入列表）；
-        3. 授权完成后在菜单栏点击「重启 Agent 守护进程」即可生效。
+        由于 macOS 系统限制，完全磁盘访问权限需在系统设置中手动添加一次：
+        1. 点击「打开完全磁盘访问设置」（如系统设置停在旧页面，请在左侧点「隐私与安全性」→ 右侧点「完全磁盘访问权限」）；
+        2. 点击列表左下角的「+」号，在「应用程序」中选择「Gemini Companion」并打开（或点「在访达中显示 App」直接拖入列表）；
+        3. 开启开关后，点菜单栏里的「重启 Agent 守护进程」即可生效。
         """
         alert.addButton(withTitle: "打开完全磁盘访问设置")
         alert.addButton(withTitle: "在访达中显示 App")
         alert.addButton(withTitle: interactive ? "关闭" : "稍后再说")
 
+        let fdaUrl = URL(string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_AllFiles")
+            ?? URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")!
         let resp = alert.runModal()
         if resp == .alertFirstButtonReturn {
-            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
-                NSWorkspace.shared.open(url)
-            }
+            NSWorkspace.shared.open(fdaUrl)
         } else if resp == .alertSecondButtonReturn {
             NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: Bundle.main.bundlePath)])
-            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
-                NSWorkspace.shared.open(url)
-            }
+            NSWorkspace.shared.open(fdaUrl)
         }
     }
 
