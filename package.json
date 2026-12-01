@@ -1,0 +1,26 @@
+{
+  "name": "opl-gemini-mac-bridge",
+  "version": "0.2.0",
+  "type": "module",
+  "license": "MIT",
+  "description": "Local MCP servers for Gemini for Mac desktop control and asynchronous coding tasks with Codex, DSH, Claude Code, and Antigravity.",
+  "author": "One Person Lab",
+  "homepage": "https://github.com/gaofeng21cn/opl-gemini-mac-bridge#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/gaofeng21cn/opl-gemini-mac-bridge.git"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "doctor": "node bin/doctor.mjs",
+    "start:runner": "node src/agent-runner-mcp.mjs",
+    "start:daemon": "node src/agent-daemon.mjs",
+    "daemon:install": "sh bin/install-launchagent.sh install",
+    "daemon:status": "sh bin/install-launchagent.sh status",
+    "daemon:uninstall": "sh bin/install-launchagent.sh uninstall",
+    "sync:codex": "node bin/codex-thread-sync.mjs",
+    "test": "node --test test/agent-runner.test.mjs"
+  }
+}

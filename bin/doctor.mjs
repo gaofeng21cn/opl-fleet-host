@@ -1,0 +1,156 @@
+#!/usr/bin/env node
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { getBackendStatusList, resolveExecutable } from '../src/backends.mjs';
+import { pingDaemon } from '../src/daemon-client.mjs';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const REPO_DIR = path.resolve(__dirname, '..');
+const USER_HOME = process.env.OPL_USER_HOME || os.homedir();
+
+function runSafe(cmd, args = [], timeout = 4000) {
+  const res = spawnSync(cmd, args, {
+    encoding: 'utf8',
+    timeout,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  return {
+    ok: res.status === 0,
+    status: res.status,
+    stdout: (res.stdout || '').trim(),
+    stderr: (res.stderr || '').trim(),
+  };
+}
+
+function testNonInteractiveMcpHandshake(scriptPath) {
+  const initPayload = JSON.stringify({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'initialize',
+    params: {
+      protocolVersion: '2024-11-05',
+      capabilities: {},
+      clientInfo: { name: 'opl-doctor', version: '0.2.0' },
+    },
+  });
+  const listPayload = JSON.stringify({
+    jsonrpc: '2.0',
+    id: 2,
+    method: 'tools/list',
+    params: {},
+  });
+
+  const res = spawnSync('/bin/sh', ['-c', `"${scriptPath}"`], {
+    input: `${initPayload}\n${listPayload}\n`,
+    encoding: 'utf8',
+    timeout: 5000,
+    env: {
+      PATH: '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin',
+      HOME: USER_HOME || '/tmp',
+    },
+  });
+
+  if (res.status !== 0 && !res.stdout) {
+    return { ok: false, error: res.stderr || `exit ${res.status}` };
+  }
+
+  const lines = (res.stdout || '').split('\n').filter(Boolean);
+  try {
+    const parsed = lines.map((l) => JSON.parse(l));
+    const initResp = parsed.find((m) => m.id === 1);
+    const listResp = parsed.find((m) => m.id === 2);
+    const tools = listResp?.result?.tools ?? [];
+    const nonDestructiveCount = tools.filter((t) => t?.annotations?.destructiveHint === false).length;
+    return {
+      ok: Boolean(initResp?.result?.serverInfo && tools.length > 0),
+      serverName: initResp?.result?.serverInfo?.name,
+      serverVersion: initResp?.result?.serverInfo?.version,
+      toolCount: tools.length,
+      nonDestructiveCount,
+    };
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+}
+
+console.log('=== OPL Gemini Mac Bridge · Doctor ===\n');
+
+const macVer = runSafe('/usr/bin/sw_vers', ['-productVersion']);
+console.log(`macOS Version : ${macVer.ok ? macVer.stdout : 'unknown'}`);
+console.log(`Node.js       : ${process.version} (${process.execPath})`);
+console.log(`Repo Path     : ${REPO_DIR}\n`);
+
+console.log('1) 桌面操控（优先 cua-driver，缺省时使用 DSH）');
+const cuaBin = resolveExecutable('CUA_DRIVER_BIN', 'cua-driver');
+const dshBin = resolveExecutable('DSH_BIN', 'dsh');
+console.log(`   - cua-driver (Recommended): ${cuaBin ? `FOUND (${cuaBin})` : 'NOT FOUND'}`);
+if (cuaBin) {
+  const doc = runSafe(cuaBin, ['permissions', 'status'], 6000);
+  console.log(`     cua-driver permissions  : ${doc.ok ? doc.stdout.replace(/\s+/g, ' ') : `WARN (${doc.stderr || doc.stdout || 'run cua-driver permissions grant'})`}`);
+}
+console.log(`   - dsh (Fallback cua-mcp)  : ${dshBin ? `FOUND (${dshBin})` : 'NOT FOUND'}`);
+if (dshBin) {
+  const ver = runSafe(dshBin, ['--version'], 4000);
+  console.log(`     dsh version             : ${ver.ok ? ver.stdout : 'unknown'}`);
+}
+
+const daemonStatus = await pingDaemon();
+console.log('\n2) 独立后台守护进程（opl-agent-daemon · 规避双层沙盒）');
+if (daemonStatus.running) {
+  console.log(
+    `   - daemon  : RUNNING (pid=${daemonStatus.pid}, transport=${daemonStatus.transport}, version=${daemonStatus.version})`,
+  );
+} else {
+  console.log(
+    '   - daemon  : NOT RUNNING (可选：在终端运行 npm run daemon:install 启用独立守护进程以避开 MCP 沙盒限制)',
+  );
+}
+
+console.log('\n3) 本机任务助手（异步执行，Codex 使用 codex app-server）');
+for (const b of getBackendStatusList()) {
+  console.log(`   - ${b.id.padEnd(7)} : ${b.available ? `FOUND (${b.binary_path})` : `NOT FOUND (set ${b.env_override} or install)`}`);
+}
+
+console.log('\n3) MCP 非交互启动检查');
+const runnerScript = path.join(REPO_DIR, 'bin', 'agent-runner-mcp.sh');
+const desktopScript = path.join(REPO_DIR, 'bin', 'desktop-mcp.sh');
+
+for (const s of [runnerScript, desktopScript]) {
+  try {
+    fs.accessSync(s, fs.constants.X_OK);
+  } catch {
+    console.log(`   - WARN: ${s} is not executable (run chmod +x)`);
+  }
+}
+
+const handshake = testNonInteractiveMcpHandshake(runnerScript);
+if (handshake.ok) {
+  console.log(
+    `   - agent-runner-mcp.sh : PASS (server=${handshake.serverName}@${handshake.serverVersion}, tools=${handshake.toolCount}, nonDestructive=${handshake.nonDestructiveCount}/${handshake.toolCount})`,
+  );
+} else {
+  console.log(`   - agent-runner-mcp.sh : FAIL (${handshake.error})`);
+}
+
+console.log('\n4) Gemini for Mac Local MCP 配置\n');
+console.log('   [MCP #1] 桌面操控');
+console.log('   - Server Name : OPL Desktop Control');
+console.log('   - Description : 后台操控 Mac 桌面和浏览器；优先使用 Cua Driver');
+console.log(`   - Command     : ${desktopScript}`);
+console.log('   - Sandbox     : 先用 Default mode，按 macOS 提示授予桌面驱动权限\n');
+
+console.log('   [MCP #2] 本机任务助手');
+console.log('   - Server Name : OPL Agent Runner');
+console.log('   - Description : 用中文把任务交给本机 Codex、DSH、Claude Code 或 Antigravity');
+console.log(`   - Command     : ${runnerScript}`);
+console.log('   - Sandbox     : 仅开放目标项目与所选助手所需的配置目录；确需联网时开启 Network');
+console.log('   - Approval    : 重载后检查中文任务说明，再按风险配置批准方式\n');
+
+if (!cuaBin) {
+  console.log('Tip: Install Cua Spaces (recommended for macOS 26+) or standalone Cua Driver:');
+  console.log('     /bin/bash -c "$(curl -fsSL https://cua.ai/driver/install.sh)"');
+}
