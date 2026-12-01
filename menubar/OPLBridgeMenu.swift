@@ -7,6 +7,7 @@ struct DaemonMeta: Decodable {
     let started_at: String?
     let socket_path: String?
     let ipc_dir: String?
+    let allowed_roots: String?
 }
 
 struct JobMeta: Decodable {
@@ -26,23 +27,29 @@ enum DesktopDriverState {
 final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private var timer: Timer?
+    private var hostedDaemon: Process?
+    private var intentionalStop = false
+    private var promptedFdaThisSession = false
 
     private let stateDir: String
     private let repoDir: String
+    private let allowedRoots: String
     private let launchAgentLabel = "com.opl.agent-daemon"
 
     override init() {
         let env = ProcessInfo.processInfo.environment
+        let home = NSHomeDirectory()
         self.stateDir = env["OPL_BRIDGE_STATE_DIR"] ?? "/tmp/opl-gemini-companion"
+        self.allowedRoots = env["OPL_DAEMON_ALLOWED_ROOTS"] ?? home
         if let explicitRepo = env["OPL_BRIDGE_REPO_DIR"], !explicitRepo.isEmpty {
             self.repoDir = explicitRepo
         } else {
             let bundlePath = Bundle.main.bundlePath
             let parent = URL(fileURLWithPath: bundlePath).deletingLastPathComponent().deletingLastPathComponent().path
-            if FileManager.default.fileExists(atPath: "\(parent)/bin/install-launchagent.sh") {
+            if FileManager.default.fileExists(atPath: "\(parent)/src/agent-daemon.mjs") {
                 self.repoDir = parent
             } else {
-                self.repoDir = "\(NSHomeDirectory())/workspace/app/opl-gemini-companion"
+                self.repoDir = "\(home)/workspace/app/opl-gemini-companion"
             }
         }
         super.init()
@@ -51,10 +58,46 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+
+        // Start App-hosted daemon so child agents (Codex/DSH/Claude/Agy/Git) inherit this .app's TCC permissions
+        ensureHostedDaemonRunning()
         refreshStatus()
+
+        // Proactively guide user through Full Disk Access on launch if not yet granted
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+            guard let self else { return }
+            if !self.hasFullDiskAccess() && !self.promptedFdaThisSession {
+                self.promptedFdaThisSession = true
+                self.promptForFullDiskAccess(interactive: false)
+            }
+        }
+
         timer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
             self?.refreshStatus()
         }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        intentionalStop = true
+        stopHostedDaemon()
+    }
+
+    private func resolveNodeBinary() -> String? {
+        let fm = FileManager.default
+        let env = ProcessInfo.processInfo.environment
+        var candidates: [String] = []
+        if let explicit = env["NODE_BIN"], !explicit.isEmpty {
+            candidates.append(explicit)
+        }
+        candidates.append(contentsOf: [
+            "/opt/homebrew/bin/node",
+            "/usr/local/bin/node",
+            "/usr/bin/node",
+        ])
+        for path in candidates where fm.isExecutableFile(atPath: path) {
+            return path
+        }
+        return nil
     }
 
     private func isPidAlive(_ pid: Int) -> Bool {
@@ -73,6 +116,127 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate {
         return (meta, isPidAlive(pid))
     }
 
+    private func hasFullDiskAccess() -> Bool {
+        let home = NSHomeDirectory()
+        // Standard TCC-protected files that return EPERM without Full Disk Access
+        let probes = [
+            "\(home)/Library/Application Support/com.apple.TCC/TCC.db",
+            "\(home)/Library/Safari/Bookmarks.plist",
+            "\(home)/Library/Messages/chat.db",
+        ]
+        for path in probes {
+            if FileManager.default.isReadableFile(atPath: path) {
+                return true
+            }
+            if let handle = FileHandle(forReadingAtPath: path) {
+                try? handle.close()
+                return true
+            }
+        }
+        return false
+    }
+
+    private func bootoutLegacyLaunchAgent() {
+        let uid = getuid()
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        task.arguments = ["bootout", "gui/\(uid)/\(launchAgentLabel)"]
+        task.standardOutput = Pipe()
+        task.standardError = Pipe()
+        try? task.run()
+        task.waitUntilExit()
+    }
+
+    private func ensureHostedDaemonRunning() {
+        if let proc = hostedDaemon, proc.isRunning {
+            return
+        }
+        // If a legacy launchd daemon is running from outside the App, take over cleanly
+        // so all spawned agents inherit Gemini Companion.app's TCC permissions.
+        let (existingMeta, existingAlive) = loadDaemonMeta()
+        if existingAlive, let existingPid = existingMeta?.pid, existingPid != Int(hostedDaemon?.processIdentifier ?? -1) {
+            bootoutLegacyLaunchAgent()
+            kill(Int32(existingPid), SIGTERM)
+            usleep(250_000)
+        }
+        startHostedDaemon()
+    }
+
+    private func startHostedDaemon() {
+        guard let nodeBin = resolveNodeBinary() else { return }
+        let daemonScript = "\(repoDir)/src/agent-daemon.mjs"
+        guard FileManager.default.fileExists(atPath: daemonScript) else { return }
+
+        try? FileManager.default.createDirectory(atPath: stateDir, withIntermediateDirectories: true)
+        let outPath = "\(stateDir)/daemon.out.log"
+        let errPath = "\(stateDir)/daemon.err.log"
+        if !FileManager.default.fileExists(atPath: outPath) {
+            FileManager.default.createFile(atPath: outPath, contents: nil)
+        }
+        if !FileManager.default.fileExists(atPath: errPath) {
+            FileManager.default.createFile(atPath: errPath, contents: nil)
+        }
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: nodeBin)
+        proc.arguments = [daemonScript]
+        proc.currentDirectoryURL = URL(fileURLWithPath: repoDir)
+
+        let home = NSHomeDirectory()
+        var env = ProcessInfo.processInfo.environment
+        env["HOME"] = home
+        env["OPL_USER_HOME"] = home
+        env["OPL_BRIDGE_STATE_DIR"] = stateDir
+        env["OPL_DAEMON_ALLOWED_ROOTS"] = allowedRoots
+        env["PATH"] = "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:\(env["PATH"] ?? "")"
+        proc.environment = env
+
+        if let outHandle = FileHandle(forWritingAtPath: outPath) {
+            outHandle.seekToEndOfFile()
+            proc.standardOutput = outHandle
+        }
+        if let errHandle = FileHandle(forWritingAtPath: errPath) {
+            errHandle.seekToEndOfFile()
+            proc.standardError = errHandle
+        }
+
+        intentionalStop = false
+        proc.terminationHandler = { [weak self] terminated in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if self.hostedDaemon === terminated {
+                    self.hostedDaemon = nil
+                }
+                self.refreshStatus()
+                if !self.intentionalStop {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+                        guard let self, !self.intentionalStop else { return }
+                        self.startHostedDaemon()
+                    }
+                }
+            }
+        }
+
+        do {
+            try proc.run()
+            self.hostedDaemon = proc
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                self?.refreshStatus()
+            }
+        } catch {
+            self.hostedDaemon = nil
+        }
+    }
+
+    private func stopHostedDaemon() {
+        intentionalStop = true
+        if let proc = hostedDaemon, proc.isRunning {
+            proc.terminate()
+        }
+        hostedDaemon = nil
+        bootoutLegacyLaunchAgent()
+    }
+
     private func detectDesktopDriver() -> DesktopDriverState {
         let home = NSHomeDirectory()
         let fm = FileManager.default
@@ -85,6 +249,7 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate {
             return .cuaDriver(path: path)
         }
         let dshCandidates = [
+            "\(home)/.local/bin/dsh",
             "/opt/homebrew/bin/dsh",
             "/usr/local/bin/dsh",
         ]
@@ -114,6 +279,8 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func refreshStatus() {
         let (meta, alive) = loadDaemonMeta()
+        let isAppHosted = hostedDaemon?.isRunning == true
+        let fdaGranted = hasFullDiskAccess()
         let desktopDriver = detectDesktopDriver()
         let (runningCount, recentJobs) = loadRecentJobs()
 
@@ -123,6 +290,8 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate {
                 symbolName = "bolt.slash.circle"
             } else if runningCount > 0 {
                 symbolName = "arrow.triangle.2.circlepath.circle.fill"
+            } else if !fdaGranted {
+                symbolName = "exclamationmark.shield"
             } else {
                 symbolName = "sparkles"
             }
@@ -137,9 +306,10 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate {
             case .dshFallback: desktopSummary = "DSH cua-mcp"
             case .missing: desktopSummary = "未安装"
             }
+            let diskSummary = fdaGranted ? "完全磁盘访问已授权" : "待授予完全磁盘访问"
             button.toolTip = alive
-                ? "OPL Gemini Companion · Agent 守护进程运行中 (PID \(meta?.pid ?? 0), 活跃任务: \(runningCount)) · 桌面驱动: \(desktopSummary)"
-                : "OPL Gemini Companion · Agent 守护进程未运行 · 桌面驱动: \(desktopSummary)"
+                ? "OPL Gemini Companion · 守护进程运行中 (PID \(meta?.pid ?? 0)) · \(diskSummary) · 桌面驱动: \(desktopSummary)"
+                : "OPL Gemini Companion · 守护进程未运行 · \(diskSummary) · 桌面驱动: \(desktopSummary)"
         }
 
         let menu = NSMenu()
@@ -152,7 +322,8 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate {
         let daemonTitle: String
         if alive, let pid = meta?.pid {
             let ver = meta?.version ?? "0.2.0"
-            daemonTitle = "● Agent 守护进程: 运行中 (v\(ver) · PID \(pid))"
+            let hostLabel = isAppHosted ? "App 托管" : "外部守护进程"
+            daemonTitle = "● Agent 守护进程: 运行中 (\(hostLabel) · v\(ver) · PID \(pid))"
         } else {
             daemonTitle = "○ Agent 守护进程: 未运行"
         }
@@ -161,13 +332,26 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(daemonItem)
 
         if alive {
-            let ipcInfo = "   IPC: \(meta?.socket_path != nil ? "Socket" : "无") + \(meta?.ipc_dir != nil ? "FileQueue" : "无") · 运行中任务: \(runningCount)"
+            let rootsLabel = meta?.allowed_roots ?? allowedRoots
+            let ipcInfo = "   IPC: \(meta?.socket_path != nil ? "Socket" : "无") + \(meta?.ipc_dir != nil ? "FileQueue" : "无") · 目录范围: \(rootsLabel)"
             let infoItem = NSMenuItem(title: ipcInfo, action: nil, keyEquivalent: "")
             infoItem.isEnabled = false
             menu.addItem(infoItem)
         }
 
-        // 2. Desktop Driver section
+        // 2. Disk Permission section
+        let diskItem = NSMenuItem(
+            title: fdaGranted
+                ? "● 磁盘权限: 完全磁盘访问已授权"
+                : "⚠ 磁盘权限: 未授予完全磁盘访问（点击授权）",
+            action: fdaGranted ? nil : #selector(openFullDiskAccessGuide),
+            keyEquivalent: ""
+        )
+        diskItem.target = self
+        diskItem.isEnabled = !fdaGranted
+        menu.addItem(diskItem)
+
+        // 3. Desktop Driver section
         let desktopTitle: String
         switch desktopDriver {
         case .cuaDriver:
@@ -183,9 +367,9 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate {
 
         menu.addItem(NSMenuItem.separator())
 
-        // 3. Recent Jobs
+        // 4. Recent Jobs
         if !recentJobs.isEmpty {
-            let jobsHeader = NSMenuItem(title: "最近任务", action: nil, keyEquivalent: "")
+            let jobsHeader = NSMenuItem(title: "最近任务（活跃: \(runningCount)）", action: nil, keyEquivalent: "")
             jobsHeader.isEnabled = false
             menu.addItem(jobsHeader)
             for job in recentJobs {
@@ -199,7 +383,7 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate {
             menu.addItem(NSMenuItem.separator())
         }
 
-        // 4. Controls
+        // 5. Controls
         let startTitle = alive ? "重启 Agent 守护进程" : "启动 Agent 守护进程"
         let startItem = NSMenuItem(title: startTitle, action: #selector(restartDaemon), keyEquivalent: "r")
         startItem.target = self
@@ -211,13 +395,31 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate {
             menu.addItem(stopItem)
         }
 
+        menu.addItem(NSMenuItem.separator())
+
+        let fdaItem = NSMenuItem(
+            title: "授予「完全磁盘访问权限」...",
+            action: #selector(openFullDiskAccessGuide),
+            keyEquivalent: "d"
+        )
+        fdaItem.target = self
+        menu.addItem(fdaItem)
+
+        let foldersItem = NSMenuItem(
+            title: "申请文稿 / 下载 / 桌面目录权限",
+            action: #selector(requestStandardFolderPermissions),
+            keyEquivalent: ""
+        )
+        foldersItem.target = self
+        menu.addItem(foldersItem)
+
         switch desktopDriver {
         case .cuaDriver:
             let permItem = NSMenuItem(title: "检查 / 授予 Cua Driver 桌面权限", action: #selector(grantCuaPermissions), keyEquivalent: "p")
             permItem.target = self
             menu.addItem(permItem)
         case .dshFallback, .missing:
-            let privacyItem = NSMenuItem(title: "打开系统「隐私与安全性」设置", action: #selector(openPrivacySettings), keyEquivalent: "p")
+            let privacyItem = NSMenuItem(title: "打开系统「辅助功能」设置", action: #selector(openAccessibilitySettings), keyEquivalent: "p")
             privacyItem.target = self
             menu.addItem(privacyItem)
         }
@@ -250,12 +452,61 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func restartDaemon() {
-        runShell("\"\(repoDir)/bin/install-launchagent.sh\" restart")
+        stopHostedDaemon()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            self?.startHostedDaemon()
+        }
     }
 
     @objc private func stopDaemon() {
-        let uid = getuid()
-        runShell("launchctl bootout gui/\(uid)/\(launchAgentLabel) 2>/dev/null || true")
+        stopHostedDaemon()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            self?.refreshStatus()
+        }
+    }
+
+    @objc private func openFullDiskAccessGuide() {
+        promptForFullDiskAccess(interactive: true)
+    }
+
+    private func promptForFullDiskAccess(interactive: Bool) {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = hasFullDiskAccess()
+            ? "已获得完全磁盘访问权限"
+            : "建议为 Gemini Companion 授予「完全磁盘访问权限」"
+        alert.informativeText = """
+        Gemini Companion 直接托管后台守护进程（opl-agent-daemon），其派生的 Codex / DSH / Claude / Git 会自动继承本 App 的磁盘权限，并受目录白名单（\(allowedRoots)）保护。
+
+        由于 macOS 系统限制，完全磁盘访问权限需在系统设置中手动勾选：
+        1. 点击「打开完全磁盘访问设置」；
+        2. 在列表中开启「Gemini Companion」（如未出现，可点击「在访达中显示 App」后拖入列表）；
+        3. 授权完成后在菜单栏点击「重启 Agent 守护进程」即可生效。
+        """
+        alert.addButton(withTitle: "打开完全磁盘访问设置")
+        alert.addButton(withTitle: "在访达中显示 App")
+        alert.addButton(withTitle: interactive ? "关闭" : "稍后再说")
+
+        let resp = alert.runModal()
+        if resp == .alertFirstButtonReturn {
+            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
+                NSWorkspace.shared.open(url)
+            }
+        } else if resp == .alertSecondButtonReturn {
+            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: Bundle.main.bundlePath)])
+            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
+                NSWorkspace.shared.open(url)
+            }
+        }
+    }
+
+    @objc private func requestStandardFolderPermissions() {
+        let home = NSHomeDirectory()
+        for folder in ["Documents", "Downloads", "Desktop"] {
+            _ = try? FileManager.default.contentsOfDirectory(atPath: "\(home)/\(folder)")
+        }
+        refreshStatus()
     }
 
     @objc private func grantCuaPermissions() {
@@ -264,7 +515,7 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    @objc private func openPrivacySettings() {
+    @objc private func openAccessibilitySettings() {
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
             NSWorkspace.shared.open(url)
         }

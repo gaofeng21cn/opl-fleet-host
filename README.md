@@ -21,18 +21,16 @@ The suite consists of **1 native macOS menu bar app + 1 host LaunchAgent daemon 
 
 ## Quick Start (4 Steps)
 
-### Step 1: Run doctor & install the host daemon
+### Step 1: Build and launch the menu bar companion (`Gemini Companion.app`)
+
+`Gemini Companion.app` directly hosts `opl-agent-daemon` (so spawned agents inherit the `.app`'s macOS TCC permissions), enforces `OPL_DAEMON_ALLOWED_ROOTS="$HOME"` by default, and guides you through **Full Disk Access** on first launch:
 
 ```bash
 npm run doctor
-npm run daemon:install
-```
-
-### Step 2: Build and launch the menu bar companion (`Gemini Companion.app`)
-
-```bash
 sh bin/build-menubar.sh --install && open "/Applications/Gemini Companion.app"
 ```
+
+*(Headless / CLI-only alternative without the menu bar app: `OPL_DAEMON_ALLOWED_ROOTS="$HOME" npm run daemon:install`.)*
 
 ### Step 3: Configure OPL Gateway API keys (optional, aligned with `opl-dsh`)
 

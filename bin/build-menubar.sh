@@ -45,9 +45,19 @@ cat > "$OUT_APP/Contents/Info.plist" <<EOF
   <string>13.0</string>
   <key>LSUIElement</key>
   <true/>
+  <key>NSDesktopFolderUsageDescription</key>
+  <string>OPL Gemini Companion 需要访问桌面目录以代表本地编码助手执行授权任务。</string>
+  <key>NSDocumentsFolderUsageDescription</key>
+  <string>OPL Gemini Companion 需要访问文稿目录以代表本地编码助手执行授权任务。</string>
+  <key>NSDownloadsFolderUsageDescription</key>
+  <string>OPL Gemini Companion 需要访问下载目录以代表本地编码助手执行授权任务。</string>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>OPL Gemini Companion 需要自动化权限以协助检查状态和启动本地工具。</string>
 </dict>
 </plist>
 EOF
+
+/usr/bin/codesign --force --deep --sign - "$OUT_APP" >/dev/null 2>&1 || true
 
 echo "[opl-gemini-companion] Built: $OUT_APP"
 
