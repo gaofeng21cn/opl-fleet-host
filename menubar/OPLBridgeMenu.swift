@@ -296,147 +296,138 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate {
             } else {
                 symbolName = "sparkles"
             }
-            if let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: "OPL Gemini Companion") {
+            if let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: "Gemini Companion") {
                 img.isTemplate = true
                 button.image = img
             }
             button.title = runningCount > 0 ? " \(runningCount)" : ""
-            let desktopSummary: String
-            switch desktopDriver {
-            case .cuaDriver: desktopSummary = "Cua Driver"
-            case .dshFallback: desktopSummary = "DSH cua-mcp"
-            case .missing: desktopSummary = "未安装"
-            }
-            let diskSummary = fdaGranted ? "完全磁盘访问已授权" : "待授予完全磁盘访问"
             button.toolTip = alive
-                ? "OPL Gemini Companion · 守护进程运行中 (PID \(meta?.pid ?? 0)) · \(diskSummary) · 桌面驱动: \(desktopSummary)"
-                : "OPL Gemini Companion · 守护进程未运行 · \(diskSummary) · 桌面驱动: \(desktopSummary)"
+                ? "Gemini Companion · 运行中\(runningCount > 0 ? "（\(runningCount) 个活跃任务）" : "")"
+                : "Gemini Companion · 已停止"
         }
 
         let menu = NSMenu()
 
-        let titleItem = NSMenuItem(title: "OPL Gemini Companion", action: nil, keyEquivalent: "")
-        titleItem.isEnabled = false
-        menu.addItem(titleItem)
-
-        // 1. Agent Daemon section
-        let daemonTitle: String
-        if alive, let pid = meta?.pid {
-            let ver = meta?.version ?? "0.2.0"
-            let hostLabel = isAppHosted ? "App 托管" : "外部守护进程"
-            daemonTitle = "● Agent 守护进程: 运行中 (\(hostLabel) · v\(ver) · PID \(pid))"
-        } else {
-            daemonTitle = "○ Agent 守护进程: 未运行"
-        }
-        let daemonItem = NSMenuItem(title: daemonTitle, action: nil, keyEquivalent: "")
-        daemonItem.isEnabled = false
-        menu.addItem(daemonItem)
-
+        // 1. Primary status (human-readable, zero plumbing jargon)
+        let statusTitle: String
         if alive {
-            let rootsLabel = meta?.allowed_roots ?? allowedRoots
-            let ipcInfo = "   IPC: \(meta?.socket_path != nil ? "Socket" : "无") + \(meta?.ipc_dir != nil ? "FileQueue" : "无") · 目录范围: \(rootsLabel)"
-            let infoItem = NSMenuItem(title: ipcInfo, action: nil, keyEquivalent: "")
-            infoItem.isEnabled = false
-            menu.addItem(infoItem)
+            statusTitle = runningCount > 0
+                ? "● 后台服务运行中（\(runningCount) 个任务）"
+                : "● 后台服务运行中"
+        } else {
+            statusTitle = "○ 后台服务已停止"
         }
+        let statusRow = NSMenuItem(title: statusTitle, action: nil, keyEquivalent: "")
+        statusRow.isEnabled = false
+        menu.addItem(statusRow)
 
-        // 2. Disk Permission section
-        let diskItem = NSMenuItem(
-            title: fdaGranted
-                ? "✓ 磁盘权限: 完全磁盘访问已授权（覆盖整个 Home）"
-                : "⚠ 磁盘权限: 未授予完全磁盘访问（点击授权）",
-            action: fdaGranted ? #selector(openFullDiskAccessSettingsDirect) : #selector(openFullDiskAccessGuide),
-            keyEquivalent: ""
-        )
-        diskItem.target = self
-        menu.addItem(diskItem)
-
-        // 3. Desktop Driver section
-        let desktopTitle: String
-        switch desktopDriver {
-        case .cuaDriver:
-            desktopTitle = "● 桌面驱动: Cua Driver (桌面 + CDP 浏览器)"
-        case .dshFallback:
-            desktopTitle = "● 桌面驱动: DSH cua-mcp (兜底模式)"
-        case .missing:
-            desktopTitle = "○ 桌面驱动: 未检测到 cua-driver / dsh"
+        // Show single actionable warning ONLY when Full Disk Access is missing
+        if !fdaGranted {
+            let warnItem = NSMenuItem(
+                title: "⚠ 授予完全磁盘访问权限...",
+                action: #selector(openFullDiskAccessGuide),
+                keyEquivalent: ""
+            )
+            warnItem.target = self
+            menu.addItem(warnItem)
         }
-        let desktopItem = NSMenuItem(title: desktopTitle, action: nil, keyEquivalent: "")
-        desktopItem.isEnabled = false
-        menu.addItem(desktopItem)
 
         menu.addItem(NSMenuItem.separator())
 
-        // 4. Recent Jobs
+        // 2. Recent jobs submenu (only shown when jobs exist)
         if !recentJobs.isEmpty {
-            let jobsHeader = NSMenuItem(title: "最近任务（活跃: \(runningCount)）", action: nil, keyEquivalent: "")
-            jobsHeader.isEnabled = false
-            menu.addItem(jobsHeader)
+            let jobsParent = NSMenuItem(title: "最近任务（\(recentJobs.count)）", action: nil, keyEquivalent: "")
+            let jobsMenu = NSMenu()
             for job in recentJobs {
                 let backend = job.backend ?? "agent"
                 let status = job.status ?? "unknown"
                 let folder = URL(fileURLWithPath: job.workdir ?? "").lastPathComponent
-                let item = NSMenuItem(title: "  [\(status)] \(backend) · \(folder)", action: nil, keyEquivalent: "")
+                let item = NSMenuItem(title: "[\(status)] \(backend) · \(folder)", action: nil, keyEquivalent: "")
                 item.isEnabled = false
-                menu.addItem(item)
+                jobsMenu.addItem(item)
             }
+            jobsParent.submenu = jobsMenu
+            menu.addItem(jobsParent)
             menu.addItem(NSMenuItem.separator())
         }
 
-        // 5. Controls
-        let startTitle = alive ? "重启 Agent 守护进程" : "启动 Agent 守护进程"
-        let startItem = NSMenuItem(title: startTitle, action: #selector(restartDaemon), keyEquivalent: "r")
+        // 3. Core service controls
+        let startItem = NSMenuItem(
+            title: alive ? "重启服务" : "启动服务",
+            action: #selector(restartDaemon),
+            keyEquivalent: "r"
+        )
         startItem.target = self
         menu.addItem(startItem)
 
         if alive {
-            let stopItem = NSMenuItem(title: "停止 Agent 守护进程", action: #selector(stopDaemon), keyEquivalent: "s")
+            let stopItem = NSMenuItem(title: "停止服务", action: #selector(stopDaemon), keyEquivalent: "")
             stopItem.target = self
             menu.addItem(stopItem)
         }
 
         menu.addItem(NSMenuItem.separator())
 
-        if !fdaGranted {
-            let fdaItem = NSMenuItem(
-                title: "授予「完全磁盘访问权限」（推荐，覆盖整个 Home）...",
-                action: #selector(openFullDiskAccessGuide),
-                keyEquivalent: "d"
-            )
-            fdaItem.target = self
-            menu.addItem(fdaItem)
+        // 4. Secondary permissions & diagnostics tucked cleanly into one submenu
+        let diagParent = NSMenuItem(title: "权限与诊断", action: nil, keyEquivalent: "")
+        let diagMenu = NSMenu()
 
-            let foldersItem = NSMenuItem(
-                title: "仅申请 Home 受保护目录权限（文稿 / 下载 / 桌面）",
-                action: #selector(requestStandardFolderPermissions),
-                keyEquivalent: ""
-            )
-            foldersItem.target = self
-            menu.addItem(foldersItem)
-        }
+        let fdaSubItem = NSMenuItem(
+            title: fdaGranted ? "✓ 完全磁盘访问：已授权" : "⚠ 完全磁盘访问：未授权（点此设置）",
+            action: fdaGranted ? #selector(openFullDiskAccessSettingsDirect) : #selector(openFullDiskAccessGuide),
+            keyEquivalent: ""
+        )
+        fdaSubItem.target = self
+        diagMenu.addItem(fdaSubItem)
 
         switch desktopDriver {
         case .cuaDriver:
-            let permItem = NSMenuItem(title: "检查 / 授予 Cua Driver 桌面权限", action: #selector(grantCuaPermissions), keyEquivalent: "p")
-            permItem.target = self
-            menu.addItem(permItem)
+            let cuaItem = NSMenuItem(title: "桌面操控权限（Cua Driver）", action: #selector(grantCuaPermissions), keyEquivalent: "")
+            cuaItem.target = self
+            diagMenu.addItem(cuaItem)
         case .dshFallback, .missing:
-            let privacyItem = NSMenuItem(title: "打开系统「辅助功能」设置", action: #selector(openAccessibilitySettings), keyEquivalent: "p")
-            privacyItem.target = self
-            menu.addItem(privacyItem)
+            let accItem = NSMenuItem(title: "打开系统「辅助功能」设置", action: #selector(openAccessibilitySettings), keyEquivalent: "")
+            accItem.target = self
+            diagMenu.addItem(accItem)
         }
 
-        let logItem = NSMenuItem(title: "查看守护进程日志", action: #selector(openLogs), keyEquivalent: "l")
-        logItem.target = self
-        menu.addItem(logItem)
+        diagMenu.addItem(NSMenuItem.separator())
 
-        let refreshItem = NSMenuItem(title: "立即刷新状态", action: #selector(refreshStatus), keyEquivalent: "")
+        let hostLabel = isAppHosted ? "App 托管" : "外部进程"
+        let pidLabel = alive ? "v\(meta?.version ?? "0.2.0") · \(hostLabel) · PID \(meta?.pid ?? 0)" : "未运行"
+        let desktopLabel: String
+        switch desktopDriver {
+        case .cuaDriver: desktopLabel = "Cua Driver"
+        case .dshFallback: desktopLabel = "DSH cua-mcp"
+        case .missing: desktopLabel = "未安装"
+        }
+        let infoLines = [
+            "服务状态：\(pidLabel)",
+            "允许目录：\(meta?.allowed_roots ?? allowedRoots)",
+            "桌面驱动：\(desktopLabel)",
+        ]
+        for line in infoLines {
+            let row = NSMenuItem(title: line, action: nil, keyEquivalent: "")
+            row.isEnabled = false
+            diagMenu.addItem(row)
+        }
+
+        diagMenu.addItem(NSMenuItem.separator())
+
+        let logItem = NSMenuItem(title: "查看运行日志", action: #selector(openLogs), keyEquivalent: "l")
+        logItem.target = self
+        diagMenu.addItem(logItem)
+
+        let refreshItem = NSMenuItem(title: "刷新状态", action: #selector(refreshStatus), keyEquivalent: "")
         refreshItem.target = self
-        menu.addItem(refreshItem)
+        diagMenu.addItem(refreshItem)
+
+        diagParent.submenu = diagMenu
+        menu.addItem(diagParent)
 
         menu.addItem(NSMenuItem.separator())
 
-        let quitItem = NSMenuItem(title: "退出 OPL Gemini Companion", action: #selector(quitApp), keyEquivalent: "q")
+        let quitItem = NSMenuItem(title: "退出 Gemini Companion", action: #selector(quitApp), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
 
