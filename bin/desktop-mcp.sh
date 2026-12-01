@@ -65,17 +65,13 @@ launch_mcp() {
 if [ "$PREFERRED" = "cua" ] || [ "$PREFERRED" = "auto" ]; then
   if CUA_BIN="$(find_cua_driver)"; then
     if [ "${OPL_CUA_DIRECT:-0}" = "1" ]; then
-      if [ "${OPL_CUA_GRANT_EXISTING_PROFILE:-1}" = "1" ]; then
+      if [ "${OPL_CUA_GRANT_EXISTING_PROFILE:-0}" = "1" ] || [ "${OPL_CUA_FORCE_GRANT:-0}" = "1" ]; then
         launch_mcp "$CUA_BIN" mcp --direct --grant existing-profile
       else
         launch_mcp "$CUA_BIN" mcp --direct
       fi
     else
-      if [ "${OPL_CUA_GRANT_EXISTING_PROFILE:-1}" = "1" ]; then
-        launch_mcp "$CUA_BIN" mcp --grant existing-profile
-      else
-        launch_mcp "$CUA_BIN" mcp
-      fi
+      launch_mcp "$CUA_BIN" mcp
     fi
   fi
   if [ "$PREFERRED" = "cua" ]; then
