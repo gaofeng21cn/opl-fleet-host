@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { resolveBackendGatewayOverrides } from './gateway-env.mjs';
 
 const REAL_HOME = process.env.OPL_USER_HOME || os.homedir();
 
@@ -190,5 +191,21 @@ export function resolveBackendCommand(backendId, params) {
     );
   }
 
-  return backend.buildCommand({ binary, ...params });
+  const gateway = resolveBackendGatewayOverrides(backendId);
+  const mergedExtraArgs = [
+    ...(gateway.extraArgs || []),
+    ...(Array.isArray(params.extraArgs) ? params.extraArgs : []),
+  ];
+  const cmd = backend.buildCommand({
+    binary,
+    ...params,
+    extraArgs: mergedExtraArgs,
+  });
+  return {
+    ...cmd,
+    env: {
+      ...(gateway.env || {}),
+      ...(cmd.env || {}),
+    },
+  };
 }

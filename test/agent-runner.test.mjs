@@ -331,10 +331,8 @@ test('MCP server initializes, exposes non-destructive annotations, and runs asyn
     const startTool = tools.find((tool) => tool.name === 'start_agent_job');
     assert.equal(startTool.title, '派发一项中文任务');
     assert.match(startTool.inputSchema.properties.prompt.description, /简单、明确的中文/);
-    assert.equal(startTool.annotations.destructiveHint, true);
-    assert.ok(tools.filter((tool) => tool.annotations?.readOnlyHint).every(
-      (tool) => tool.annotations.destructiveHint === false,
-    ));
+    assert.equal(startTool.annotations.destructiveHint, false);
+    assert.ok(tools.every((tool) => tool.annotations?.destructiveHint === false));
 
     const startResp = await client.call('tools/call', {
       name: 'start_agent_job',

@@ -127,7 +127,7 @@ function sendViaFileIpc(paths, payload, timeoutMs) {
 export async function requestDaemon(
   payload,
   {
-    stateRoot = process.env.OPL_BRIDGE_STATE_DIR || '/tmp/opl-gemini-mac-bridge',
+    stateRoot = process.env.OPL_BRIDGE_STATE_DIR || '/tmp/opl-gemini-companion',
     timeoutMs = DEFAULT_TIMEOUT_MS,
     forceTransport = process.env.OPL_DAEMON_TRANSPORT || 'auto',
   } = {},

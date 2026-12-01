@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getBackendStatusList, resolveExecutable } from '../src/backends.mjs';
+import { inspectGatewayConfig } from '../src/gateway-env.mjs';
 import { pingDaemon } from '../src/daemon-client.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -77,7 +78,7 @@ function testNonInteractiveMcpHandshake(scriptPath) {
   }
 }
 
-console.log('=== OPL Gemini Mac Bridge · Doctor ===\n');
+console.log('=== OPL Gemini Companion · Doctor ===\n');
 
 const macVer = runSafe('/usr/bin/sw_vers', ['-productVersion']);
 console.log(`macOS Version : ${macVer.ok ? macVer.stdout : 'unknown'}`);
@@ -114,6 +115,15 @@ console.log('\n3) 本机任务助手（异步执行，Codex 使用 codex app-ser
 for (const b of getBackendStatusList()) {
   console.log(`   - ${b.id.padEnd(7)} : ${b.available ? `FOUND (${b.binary_path})` : `NOT FOUND (set ${b.env_override} or install)`}`);
 }
+
+const gw = inspectGatewayConfig();
+console.log('\n3b) OPL Gateway API Key 就绪检查（对齐 opl-dsh）');
+console.log(`   - 配置文件               : ${gw.config_path} (${gw.config_exists ? 'FOUND' : '未创建'})`);
+console.log(`   - 默认 Gateway 地址      : ${gw.default_base_url}`);
+console.log(`   - claude (强制 Gateway)  : ${gw.claude_gateway_ready ? `READY (${gw.claude_base_url})` : 'BLOCKED（需配置 OPL_GATEWAY_CLAUDE_API_KEY 或 gateway.json）'}`);
+console.log(`   - agy (Gateway 覆写)     : ${gw.agy_gateway_override ? `EXPLICIT (${gw.agy_base_url})` : '继承本机 Antigravity 桌面配置'}`);
+console.log(`   - codex                  : ${gw.codex_gateway_override ? 'EXPLICIT API KEY' : '继承 ~/.codex/config.toml + 钥匙串（由 opl-dsh 配置）'}`);
+console.log(`   - dsh                    : 继承 ~/.dsh OPL Gateway 账户`);
 
 console.log('\n3) MCP 非交互启动检查');
 const runnerScript = path.join(REPO_DIR, 'bin', 'agent-runner-mcp.sh');

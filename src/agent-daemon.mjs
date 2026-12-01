@@ -8,7 +8,7 @@ import { executeRunnerTool } from './runner-core.mjs';
 
 const DAEMON_VERSION = '0.2.0';
 
-export function getDaemonPaths(stateRoot = process.env.OPL_BRIDGE_STATE_DIR || '/tmp/opl-gemini-mac-bridge') {
+export function getDaemonPaths(stateRoot = process.env.OPL_BRIDGE_STATE_DIR || '/tmp/opl-gemini-companion') {
   const ipcDir = path.join(stateRoot, 'ipc');
   return {
     stateRoot,
@@ -53,7 +53,7 @@ function atomicWriteJson(targetPath, data) {
 }
 
 export async function startAgentDaemon({
-  stateRoot = process.env.OPL_BRIDGE_STATE_DIR || '/tmp/opl-gemini-mac-bridge',
+  stateRoot = process.env.OPL_BRIDGE_STATE_DIR || '/tmp/opl-gemini-companion',
   enableUnixSocket = process.env.OPL_DAEMON_DISABLE_UNIX_SOCKET !== '1',
   enableFileIpc = process.env.OPL_DAEMON_DISABLE_FILE_IPC !== '1',
   ipcPollMs = 40,

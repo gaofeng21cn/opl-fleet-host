@@ -6,7 +6,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { resolveBackendCommand, resolveExecutable } from './backends.mjs';
 import { CodexAppServerClient, formatThreadUri, normalizeThreadId } from './codex-app-server.mjs';
 
-const STATE_ROOT = process.env.OPL_BRIDGE_STATE_DIR || '/tmp/opl-gemini-mac-bridge';
+const STATE_ROOT = process.env.OPL_BRIDGE_STATE_DIR || '/tmp/opl-gemini-companion';
 const JOBS_DIR = path.join(STATE_ROOT, 'jobs');
 const TAIL_MAX_BYTES = 64 * 1024;
 const DEFAULT_MAX_CONCURRENT = 32;

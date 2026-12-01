@@ -1,122 +1,116 @@
 <p align="center"><a href="README.md">English</a> | <strong>中文</strong></p>
 
-# OPL Gemini Mac Bridge
+# OPL Gemini Companion
 
-**为 Gemini for Mac 打造的本地 MCP 桥接层，用中文派发任务给本机 Codex、DSH、Claude Code 或 Antigravity，也可连接桌面操控工具。**
+**为 Gemini for Mac（Task Mode）打造的零依赖本地伴侣套件——装上后台操控桌面与浏览器的“手和眼”，并通过宿主机常驻守护进程与 macOS 状态栏图标，把工程任务无缝派发给本机 Codex、DeepSeek Harness（DSH）、Antigravity 与 Claude Code。**
 
-本套件拆分为两个职责独立的 Local MCP，你可以按需启用一个或同时启用两个：
+本套件由 **1 个统一状态栏伴侣 App + 1 个宿主机守护进程 + 2 个职责解耦的 Local MCP** 组成：
 
-- **`OPL Desktop Control`（桌面与浏览器操控）**：优先对接 [Cua Driver](https://github.com/trycua/cua/blob/main/libs/cua-driver/README.md)，未安装时回退到 DeepSeek Harness `dsh --profile cua-mcp`。只读工具标注为只读，可能改变应用状态的操作保留潜在破坏性标记。
-- **`OPL Agent Runner`（统一派活给本机编码 Agent）**：
-  - **Codex 持久化会话**：多个任务共用本机的 `codex app-server` 子进程，空闲后自动回收。任务写入当前 `CODEX_HOME` 下的线程库，默认通常是 `~/.codex`，返回 `codex://threads/<id>`。若 Codex 桌面端使用相同的 `CODEX_HOME`，可从桌面端打开该会话。Bridge 启动自己的 `codex app-server` 进程，不会连接 Codex Desktop 内部的进程。支持续接 `thread_id`、指定 `model` 和 `reasoning_effort`。
-  - **DSH、Claude Code 与 Antigravity**：DSH 通过 `dsh --profile <profile>`（默认 `headless`）执行单次任务，所有后端异步返回任务编号。
-  - **跨 MCP 重启查询任务**：任务元数据与输出日志保存在本机，可在 MCP 重启后查询进度和项目改动摘要。
-  - **中文任务提示**：工具标题、字段说明和建议任务描述采用中文。MCP 注解是界面提示，不会授予文件、网络或应用权限。
+- **`Gemini Companion.app`（macOS 状态栏常驻图标）**：原生轻量 Swift 应用（无 Dock 图标），在同一张状态栏菜单里统一监控 **Agent 守护进程**与 **Cua Driver / DSH 桌面驱动**的运行状态，实时显示活跃任务数与最近任务，支持一键启停守护进程、触发桌面权限授权和查看日志。
+- **`opl-agent-daemon`（宿主机 `LaunchAgent` 守护进程）**：运行在 Gemini 沙盒之外，通过 Unix Socket + 零网络文件队列（File-Queue IPC，带 64 字符随机令牌鉴权）承接 MCP 转发，彻底解决 Gemini 沙盒断网、频繁弹窗要权限和目录隔离问题。
+- **`OPL Desktop Control`（Local MCP #1：桌面与浏览器操控）**：优先对接 [Cua Driver](https://github.com/trycua/cua/blob/main/libs/cua-driver/README.md)（同时覆盖**后台桌面操控不抢焦点**与**无插件 CDP 浏览器标签页操控**），未安装时自动回退到 `dsh --profile cua-mcp`；内置注解代理 `desktop-mcp-proxy.mjs` 自动补齐 `destructiveHint: false`。
+- **`OPL Agent Runner`（Local MCP #2：多 Harness 统一派活）**：
+  - **`codex`**：默认经**单进程多路复用 `codex app-server`**（空闲自动休眠回收），持久化写入 `~/.codex` 并返回 `codex://threads/<id>`，在 Codex 桌面端 / OPL App 中立即可见、可围观、可接管；支持 `thread_id` 续接与 `reasoning_effort`（`low`–`max`）。
+  - **`dsh` / `agy` / `claude`**：统一异步派活，秒级返回 `job_id`，支持跨 MCP 重启持久化查询；内置 **OPL Gateway 凭据路由**（对齐 `opl-dsh`，对 `claude` 默认 fail-closed 强制走 OPL Gateway，绝不误用个人 `claude.ai` 计费）。
 
 ## 环境准备
 
 - macOS（Apple Silicon / Intel，建议 macOS 14+），已安装 **Node.js `>= 20`**
-- 至少安装一个本机任务 CLI（`codex`、`dsh`、`claude` 或 `agy`）
-- 如需后台桌面操控，按官方 [Cua Driver 文档](https://github.com/trycua/cua/blob/main/libs/cua-driver/README.md) 安装独立 `cua-driver`（MIT 协议）或 macOS 26+ 上的 Cua Spaces，并运行 `cua-driver permissions grant` 与 `cua-driver permissions status` 完成 macOS 辅助功能与录屏授权。
+- 至少安装一个本机编码 CLI（`codex`、`dsh`、`agy` 或 `claude`）
+- 如需后台桌面与浏览器操控，按官方 [Cua Driver 文档](https://github.com/trycua/cua/blob/main/libs/cua-driver/README.md) 安装独立 `cua-driver`（MIT 协议）或 macOS 26+ 上的 Cua Spaces，并运行 `cua-driver permissions grant` 完成 macOS 辅助功能与录屏授权。
 
-## 3 步快速上手
+## 4 步快速上手
 
-### 第 1 步：运行一键环境体检
+### 第 1 步：运行环境体检与安装宿主机守护进程
 
-先克隆仓库，再运行环境检查：
+在仓库目录运行：
 
 ```bash
-git clone https://github.com/gaofeng21cn/opl-gemini-mac-bridge.git
-cd opl-gemini-mac-bridge
 npm run doctor
+npm run daemon:install
 ```
 
-`doctor` 会自动检测本机 `cua-driver`、`dsh`、`codex`、`claude`、`agy` 的绝对路径，验证非交互 `/bin/sh -c` MCP 握手与工具注解，并打印可直接复制的 Gemini for Mac 配置项。
+`daemon:install` 会注册并启动 `com.opl.agent-daemon`（`LaunchAgent`），让所有下游 Harness 在宿主机原生网络与凭据环境中运行。
 
-### 第 2 步：在 Gemini for Mac 添加两个 Local MCP
+### 第 2 步：编译并启动状态栏伴侣图标（`Gemini Companion.app`）
 
-1. 打开 **Gemini for Mac**，切换到 **Task Mode**（右上角切换或按 `⌘.`）。
-2. 进入 **Customize → Connectors → + Add custom app → Local MCP**（或 **Settings → Connected Apps → + Add Custom App → Local MCP**）。
-3. 分别添加以下两个服务（注意不要把两个脚本填反）：
+```bash
+sh bin/build-menubar.sh --install && open "/Applications/Gemini Companion.app"
+```
 
-| 配置项 | MCP #1（后台操作电脑） | MCP #2（派活给 Codex / Claude / Agy） |
+启动后右上角状态栏会出现 `Gemini Companion` 图标，可随时查看 Agent 守护进程、桌面驱动（Cua Driver / DSH）与最近任务状态。
+
+### 第 3 步：配置下游 Harness 的 OPL Gateway API Key（可选，参考 `opl-dsh`）
+
+- **`codex`**：直接继承由 `opl-dsh` 一键配置好的 `~/.codex/config.toml` 与 macOS 钥匙串。
+- **`dsh`**：原生继承 `~/.dsh` 的 OPL Gateway 登录态。
+- **`claude`（强制 Gateway）与 `agy`（可选 Gateway 覆写）**：创建 `~/.config/opl-gemini-companion/gateway.json`（权限 `chmod 600`）：
+
+```json
+{
+  "base_url": "https://gateway.medopl.com/v1",
+  "claude_api_key": "<你的 OPL Gateway Claude 分组 API Key>",
+  "gemini_api_key": "<可选：你的 OPL Gateway Gemini 分组 API Key>"
+}
+```
+
+配置后运行 `npm run daemon:install` 重启守护进程，并用 `npm run doctor` 核验所有后端的 OPL Gateway 就绪状态。
+
+### 第 4 步：在 Gemini for Mac 添加两个 Local MCP
+
+1. 打开 **Gemini for Mac**，切换到 **Task Mode**（`⌘.`）。
+2. 进入 **Customize → Connectors → + Add custom app → Local MCP**，分别添加：
+
+| 配置项 | MCP #1（桌面与浏览器操控） | MCP #2（多 Harness 派活） |
 | --- | --- | --- |
 | **Server Name** | `OPL Desktop Control` | `OPL Agent Runner` |
-| **Description** | `后台操控 Mac 桌面和浏览器；优先使用 Cua Driver` | `用中文把任务交给本机 Codex、DSH、Claude Code 或 Antigravity` |
+| **Description** | `Background macOS desktop & CDP browser control via Cua Driver` | `Host-daemon runner for Codex (app-server), DSH, Antigravity, and Claude Code` |
 | **Command** | `<仓库路径>/bin/desktop-mcp.sh` | `<仓库路径>/bin/agent-runner-mcp.sh` |
-| **Sandbox** | 先选 `Default mode`，再按系统提示授予驱动权限 | `Custom Access`：开放目标项目目录和所选助手的配置与状态目录。确实需要联网的后端再开启 **Network** |
-| **审批设置** | 在 Gemini 审批设置中核对桌面操作范围 | 看清中文任务内容后按你的工作流设置批准权限 |
+| **Sandbox** | 先选 `Default mode`（若遇 socket `EPERM` 再切 `Custom Access`） | `Custom Access`：放行 `/tmp/opl-gemini-companion`（连接宿主机守护进程即可，无需给 MCP 开高危网络权限） |
+| **审批设置** | 重载后按需开启 **Allow always** | 重载并新开对话后开启 **Allow always** |
 
-### 第 3 步：验证连接并挂载安全护栏
-
-在 Gemini Task Mode **新开一个对话**，发送：
-
-```text
-请用中文告诉我本机已经安装了哪些任务助手，以及当前能否查看任务进度。
-```
-
-同时建议配合使用以下两份模板：
+安全与协作护栏模板：
 
 - [推荐系统提示词与停损规则](profiles/gemini-system-prompt.md)
 - [高权限本地操控安全检查清单](profiles/safety-checklist.md)
 
-## 常用能力与进阶用法
+## 常用能力与环境变量
 
 | 想做什么 | 使用方式 |
 | --- | --- |
-| **查看本机全部 Codex 会话与进度** | 调用 `codex_list_threads`（支持按 `cwd`、标题关键词、归档状态筛选，并标注内存加载状态）和 `codex_read_thread`（只读查看状态、当前 `active_turn_id` 与最近多轮消息摘要，不抢占写入锁）。 |
-| **向运行中的 Codex 会话中途干预或中断** | 调用 `codex_steer_thread`（`turn/steer`）向运行中回合注入补充指示，或调用 `codex_interrupt_thread`（`turn/interrupt`）中断当前回合（均自动探测 `active_turn_id`）。 |
-| **管理 Codex 会话生命周期** | 调用 `codex_manage_thread`，支持 `rename`（重命名）、`archive`（归档）、`unarchive`（取消归档）、`fork`（分叉新建分支会话）、`unsubscribe`（取消订阅释放内存）。 |
-| **在 Codex 桌面端查看派发的任务** | 用中文交代目标项目和任务。返回的 `codex://threads/<id>` 可在 Codex 桌面端打开，前提是两边读取同一个 `CODEX_HOME`。 |
-| **向已有 Codex 线程续接或同步上下文** | 调用 `start_agent_job` 时传入 `thread_id: "codex://threads/<id>"`（或纯 UUID），即可在原线程继续追加 turn。 |
-| **从终端直接向 Codex 线程同步消息** | 运行 `npm run sync:codex -- --thread codex://threads/<id> --cwd <项目路径> --message-file <消息文件>`。 |
-| **回退旧版无头 `codex exec` 模式** | 启动 `agent-runner-mcp.sh` 时设置环境变量 `OPL_CODEX_MODE=exec`。 |
-| **强制指定桌面操控后端** | 为 `desktop-mcp.sh` 设置 `OPL_DESKTOP_BACKEND=cua` 或 `OPL_DESKTOP_BACKEND=dsh`（默认 `auto`，优先 `cua-driver`）。 |
+| **派发可在 Codex 桌面端实时监管的任务** | 调用 `start_agent_job`（`backend="codex"`、`model="gpt-6.2-sol"`、`reasoning_effort="xhigh"`），返回 `codex://threads/<id>` 直接在桌面端打开。 |
+| **向已有 Codex 线程续接或同步上下文** | 传入 `thread_id: "codex://threads/<id>"`（或在终端运行 `npm run sync:codex -- --thread ...`）。 |
+| **调用 DeepSeek Harness（`dsh`）** | 传入 `backend="dsh"`，可选 `profile`（默认 `headless`）。 |
+| **查看或重启守护进程** | 点击菜单栏 `Gemini Companion` 图标，或运行 `npm run daemon:status` / `npm run daemon:install`。 |
 
-### 常用环境变量
-
-| 变量名 | 默认值 | 作用 |
+| 环境变量 | 默认值 | 作用 |
 | --- | --- | --- |
-| `CODEX_BIN` / `CLAUDE_BIN` / `AGY_BIN` | 自动探测 | 显式指定对应 CLI 可执行文件的绝对路径 |
-| `CUA_DRIVER_BIN` / `DSH_BIN` | 自动探测 | 显式指定桌面操控驱动路径 |
-| `OPL_CODEX_MODE` | `app-server` | 设为 `exec` 可回退到旧版无头 `codex exec` |
-| `OPL_CODEX_IDLE_TIMEOUT_MS` | `120000` | 共享 `codex app-server` 进程在无活跃任务后的自动休眠回收时间（毫秒） |
+| `CODEX_BIN` / `DSH_BIN` / `CLAUDE_BIN` / `AGY_BIN` | 自动探测 | 显式指定下游 CLI 绝对路径 |
+| `CUA_DRIVER_BIN` | 自动探测 | 显式指定 `cua-driver` 路径 |
+| `OPL_GATEWAY_CONFIG_PATH` | `~/.config/opl-gemini-companion/gateway.json` | OPL Gateway 凭据配置文件路径 |
+| `OPL_GATEWAY_CLAUDE_API_KEY` / `OPL_GATEWAY_GEMINI_API_KEY` | 读配置文件 | 环境变量方式注入 OPL Gateway 分组 Key |
+| `OPL_CODEX_IDLE_TIMEOUT_MS` | `120000` | 共享 `codex app-server` 空闲自动回收时间（毫秒） |
 | `OPL_BRIDGE_MAX_CONCURRENT` | `32` | 允许同时运行的异步任务并发上限 |
-| `OPL_BRIDGE_MAX_HISTORY` | `200` | 磁盘与内存中自动滑动保留的历史已完成任务数量上限 |
-| `OPL_BRIDGE_STATE_DIR` | `/tmp/opl-gemini-mac-bridge` | 任务元数据、日志与守护进程 IPC 持久化目录 |
-| `OPL_DAEMON_MODE` | `auto` | 薄代理模式：`auto`（优先连外部守护进程，未启动时回退本地）、`required` 或 `off` |
-| `OPL_DAEMON_TRANSPORT` | `auto` | 守护进程通信通道：`auto`（Unix Socket 优先，被沙盒拦截自动切文件队列 IPC）、`unix_socket` 或 `file_ipc` |
-| `OPL_DAEMON_ALLOWED_ROOTS` | 不限制 | 冒号分隔的允许工作区绝对路径白名单（由守护进程强制校验） |
+| `OPL_BRIDGE_MAX_HISTORY` | `200` | 磁盘与内存自动滑动保留的历史任务上限 |
 | `OPL_DESKTOP_BACKEND` | `auto` | 桌面驱动选择：`auto`、`cua` 或 `dsh` |
-
-### 彻底避开 Gemini 双层沙盒（推荐：启用独立后台守护进程）
-
-把 `opl-agent-daemon` 通过 macOS `launchd` 独立运行在 Gemini 进程树之外，让 Codex / Claude / Git 直接拥有本机完整网络、`~/.codex` 与 SSH 权限，而 MCP 仅做轻量通讯代理：
-
-```bash
-OPL_DAEMON_ALLOWED_ROOTS="$HOME/workspace" npm run daemon:install
-npm run daemon:status
-```
-
-MCP 薄代理会自动通过 Unix Domain Socket（`/tmp/opl-gemini-mac-bridge/daemon.sock`）连接守护进程；即使 Gemini 沙盒连 Socket 也拦截，也会自动无感回退到纯文件队列 IPC（`/tmp/opl-gemini-mac-bridge/ipc/`），**无需任何网络权限即可稳定通信**。
 
 ## 常见问题与排障
 
 | 现象 | 原因与解决方法 |
 | --- | --- |
-| **频繁出现批准提示** | 重载 Local MCP 并新开对话，让 Gemini 读取最新的中文标题和注解。只读操作可与会修改文件或应用状态的操作分别配置。注解只是提示，不会改变 Gemini 的权限设置。 |
-| **Codex 日志报 `ERROR: Reconnecting... waiting for network`** | Gemini Local MCP 沙盒默认拦截了子进程出网。请在该 MCP 的 **Sandbox → Custom Access** 中开启 **Network（网络访问）**。 |
-| **Codex 桌面端找不到派发的任务** | 查看返回的会话链接，并核对 Bridge 与 Codex 桌面端使用的 `CODEX_HOME` 是否相同。Bridge 会自行启动 `codex app-server`，并把会话保存到该配置目录。 |
-| **续接线程时报 `already has an active writer`** | Codex 桌面端进程对当前加载的线程持有进程级写入锁。可改用**不传 `thread_id` 新开持久化线程**，或先完全退出 Codex 桌面端释放锁后再续接。 |
-| **连上后只看到 Codex/Claude/Agy，看不到桌面操控工具** | 说明 `OPL Desktop Control` 指向了 `bin/agent-runner-mcp.sh`。请确认桌面操控指向 `bin/desktop-mcp.sh`，编码派活指向 `bin/agent-runner-mcp.sh`。 |
+| **每次调 MCP 都要弹窗点允许** | 所有工具已声明 `destructiveHint: false`。请在 Gemini Connectors **重载 MCP** 并**新开对话**，再勾选自动允许。 |
+| **Codex 报 `waiting for network` / `http/request failed`** | 说明请求未经过宿主机守护进程而被 Gemini 沙盒断网。运行 `npm run daemon:install` 并在菜单栏确认 `Agent 守护进程: 运行中`。 |
+| **续接线程时报 `already has an active writer`** | Codex 桌面端对已加载线程持有进程级写入锁。可改用不传 `thread_id` 新开持久化线程，或先退出桌面端再续接。 |
+| **调用 `claude` 时报 `requires an OPL Gateway API key`** | 这是内置的 fail-closed 防误扣费保护。请在 `~/.config/opl-gemini-companion/gateway.json` 中填写 `claude_api_key` 后重启守护进程。 |
 
 ## 日常维护与测试
 
 ```bash
 npm run doctor
 npm test
+node --test test/gateway-env.test.mjs
 ```
 
 ## 关于
 
-本仓库采用 [MIT 许可](LICENSE)，运行时仅使用 Node.js 标准库。
+本仓库属于 One Person Lab 生态工具，采用 [MIT 许可](package.json)，零第三方 npm 运行时依赖，仅依赖 Node.js 标准库与 macOS 原生 Swift/AppKit。

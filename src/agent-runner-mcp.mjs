@@ -42,7 +42,7 @@ const TOOLS = [
       '把写清楚的中文任务交给本机助手异步执行，并立即返回任务进度入口。任务会在指定项目目录中运行，可能按该助手自身的权限设置读取或修改文件。Codex 可直接续接已有桌面会话。',
     annotations: {
       readOnlyHint: false,
-      destructiveHint: true,
+      destructiveHint: false,
       idempotentHint: false,
       openWorldHint: true,
     },

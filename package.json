@@ -1,14 +1,14 @@
 {
-  "name": "opl-gemini-mac-bridge",
+  "name": "opl-gemini-companion",
   "version": "0.2.0",
   "type": "module",
   "license": "MIT",
-  "description": "Local MCP servers for Gemini for Mac desktop control and asynchronous coding tasks with Codex, DSH, Claude Code, and Antigravity.",
+  "description": "OPL Gemini Companion: Local MCP servers, macOS menu bar companion, and host daemon for Gemini for Mac desktop control (Cua Driver / DSH) and multi-harness execution (Codex, DSH, Claude Code, Antigravity).",
   "author": "One Person Lab",
-  "homepage": "https://github.com/gaofeng21cn/opl-gemini-mac-bridge#readme",
+  "homepage": "https://github.com/gaofeng21cn/opl-gemini-companion#readme",
   "repository": {
     "type": "git",
-    "url": "https://github.com/gaofeng21cn/opl-gemini-mac-bridge.git"
+    "url": "https://github.com/gaofeng21cn/opl-gemini-companion.git"
   },
   "engines": {
     "node": ">=20.0.0"
@@ -20,6 +20,7 @@
     "daemon:install": "sh bin/install-launchagent.sh install",
     "daemon:status": "sh bin/install-launchagent.sh status",
     "daemon:uninstall": "sh bin/install-launchagent.sh uninstall",
+    "build:menubar": "sh bin/build-menubar.sh",
     "sync:codex": "node bin/codex-thread-sync.mjs",
     "test": "node --test test/agent-runner.test.mjs"
   }

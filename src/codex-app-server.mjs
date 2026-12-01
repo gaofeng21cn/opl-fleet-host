@@ -315,8 +315,8 @@ export class CodexAppServerClient {
 
     await this.request('initialize', {
       clientInfo: {
-        name: 'opl-gemini-mac-bridge',
-        title: 'OPL Agent Runner',
+        name: 'opl-gemini-companion',
+        title: 'OPL Gemini Companion',
         version: '0.2.0',
       },
       capabilities: {
@@ -451,6 +451,9 @@ export class CodexAppServerClient {
             const completedTurn = params.turn || {};
             settled = true;
             off();
+            if (activeThreadId && this.process?.stdin?.writable) {
+              void this.request('thread/unsubscribe', { threadId: activeThreadId }, 3000).catch(() => {});
+            }
             releaseSlot();
             const status = completedTurn.status || 'completed';
             onLog?.(`\n[codex app-server] turn ${completedTurn.id || activeTurnId || ''} ${status}\n`);
