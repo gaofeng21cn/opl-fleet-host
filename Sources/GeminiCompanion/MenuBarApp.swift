@@ -61,6 +61,12 @@ struct StatusSnapshot: Sendable {
     )
 }
 
+private enum DaemonPrepResult: Sendable {
+    case missingSource(String)
+    case missingNode
+    case ready(nodePath: String, tsFlags: [String], daemonScript: String, outPath: String, errPath: String)
+}
+
 @MainActor
 final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem?
@@ -281,19 +287,19 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         }
         let stateDir = self.stateDir
         let label = self.launchAgentLabel
-        Task.detached(priority: .utility) { [weak self] in
-            let (existingMeta, existingAlive) = Self.loadDaemonMeta(stateDir: stateDir)
-            if existingAlive, let existingPid = existingMeta?.pid {
-                Self.bootoutLegacyLaunchAgentSync(launchAgentLabel: label)
-                kill(Int32(existingPid), SIGTERM)
-                let deadline = Date().addingTimeInterval(1.0)
-                while Self.isPidAlive(existingPid) && Date() < deadline {
-                    usleep(50_000)
+        Task { @MainActor [weak self] in
+            await Task.detached(priority: .utility) {
+                let (existingMeta, existingAlive) = Self.loadDaemonMeta(stateDir: stateDir)
+                if existingAlive, let existingPid = existingMeta?.pid {
+                    Self.bootoutLegacyLaunchAgentSync(launchAgentLabel: label)
+                    kill(Int32(existingPid), SIGTERM)
+                    let deadline = Date().addingTimeInterval(1.0)
+                    while Self.isPidAlive(existingPid) && Date() < deadline {
+                        usleep(50_000)
+                    }
                 }
-            }
-            await MainActor.run {
-                self?.startHostedDaemon()
-            }
+            }.value
+            self?.startHostedDaemon()
         }
     }
 
@@ -320,43 +326,50 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         let runtimeDir = self.runtimeLocation.path
         let stateDir = self.stateDir
 
-        Task.detached(priority: .utility) { [weak self] in
-            let fm = FileManager.default
-            let daemonScript = "\(runtimeDir)/src/agent-daemon.ts"
-            guard fm.fileExists(atPath: daemonScript) else {
-                await MainActor.run {
-                    guard let self else { return }
-                    self.lastStartError = "未找到守护进程源码：\(daemonScript)"
-                    self.refreshStatusAsync(checkFdaPrompt: false)
+        Task { @MainActor [weak self] in
+            let prep = await Task.detached(priority: .utility) { () -> DaemonPrepResult in
+                let fm = FileManager.default
+                let daemonScript = "\(runtimeDir)/src/agent-daemon.ts"
+                guard fm.fileExists(atPath: daemonScript) else {
+                    return .missingSource("未找到守护进程源码：\(daemonScript)")
                 }
-                return
-            }
-            guard let nodeResolved = Self.resolveNodeBinary() else {
-                await MainActor.run {
-                    guard let self else { return }
-                    self.lastStartError = "未找到兼容的 Node.js（需要 >= 22.18 或 >= 22.6）"
-                    self.refreshStatusAsync(checkFdaPrompt: false)
+                guard let nodeResolved = Self.resolveNodeBinary() else {
+                    return .missingNode
                 }
-                return
-            }
 
-            try? fm.createDirectory(
-                atPath: stateDir,
-                withIntermediateDirectories: true,
-                attributes: [.posixPermissions: 0o700]
-            )
-            try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: stateDir)
+                try? fm.createDirectory(
+                    atPath: stateDir,
+                    withIntermediateDirectories: true,
+                    attributes: [.posixPermissions: 0o700]
+                )
+                try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: stateDir)
 
-            let outPath = "\(stateDir)/daemon.out.log"
-            let errPath = "\(stateDir)/daemon.err.log"
-            Self.rotateLogIfNeeded(outPath)
-            Self.rotateLogIfNeeded(errPath)
+                let outPath = "\(stateDir)/daemon.out.log"
+                let errPath = "\(stateDir)/daemon.err.log"
+                Self.rotateLogIfNeeded(outPath)
+                Self.rotateLogIfNeeded(errPath)
 
-            await MainActor.run {
-                guard let self else { return }
-                self.launchDaemonProcess(
+                return .ready(
                     nodePath: nodeResolved.path,
                     tsFlags: nodeResolved.tsFlags,
+                    daemonScript: daemonScript,
+                    outPath: outPath,
+                    errPath: errPath
+                )
+            }.value
+
+            guard let self else { return }
+            switch prep {
+            case .missingSource(let message):
+                self.lastStartError = message
+                self.refreshStatusAsync(checkFdaPrompt: false)
+            case .missingNode:
+                self.lastStartError = "未找到兼容的 Node.js（需要 >= 22.18 或 >= 22.6）"
+                self.refreshStatusAsync(checkFdaPrompt: false)
+            case .ready(let nodePath, let tsFlags, let daemonScript, let outPath, let errPath):
+                self.launchDaemonProcess(
+                    nodePath: nodePath,
+                    tsFlags: tsFlags,
                     daemonScript: daemonScript,
                     runtimeDir: runtimeDir,
                     outPath: outPath,
@@ -470,21 +483,21 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         daemonStartedAt = nil
 
         let label = self.launchAgentLabel
-        Task.detached(priority: .utility) {
-            if let pid = pidToStop, pid > 0 {
-                let deadline = Date().addingTimeInterval(1.5)
-                while Self.isPidAlive(Int(pid)) && Date() < deadline {
-                    usleep(40_000)
+        Task { @MainActor in
+            await Task.detached(priority: .utility) {
+                if let pid = pidToStop, pid > 0 {
+                    let deadline = Date().addingTimeInterval(1.5)
+                    while Self.isPidAlive(Int(pid)) && Date() < deadline {
+                        usleep(40_000)
+                    }
+                    if Self.isPidAlive(Int(pid)) {
+                        kill(pid, SIGKILL)
+                        usleep(150_000)
+                    }
                 }
-                if Self.isPidAlive(Int(pid)) {
-                    kill(pid, SIGKILL)
-                    usleep(150_000)
-                }
-            }
-            Self.bootoutLegacyLaunchAgentSync(launchAgentLabel: label)
-            await MainActor.run {
-                completion?()
-            }
+                Self.bootoutLegacyLaunchAgentSync(launchAgentLabel: label)
+            }.value
+            completion?()
         }
     }
 
@@ -559,20 +572,20 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         let errSnapshot = lastStartError
         let stateDir = self.stateDir
 
-        Task.detached(priority: .utility) { [weak self] in
-            let snapshot = Self.collectSnapshot(
-                stateDir: stateDir,
-                hostedRunning: hostedRunning,
-                errSnapshot: errSnapshot
-            )
-            await MainActor.run {
-                guard let self else { return }
-                self.latestSnapshot = snapshot
-                self.updateStatusButton(snapshot)
-                if checkFdaPrompt && !snapshot.fdaGranted && !self.promptedFdaThisSession {
-                    self.promptedFdaThisSession = true
-                    self.promptForFullDiskAccess(interactive: false)
-                }
+        Task { @MainActor [weak self] in
+            let snapshot = await Task.detached(priority: .utility) {
+                Self.collectSnapshot(
+                    stateDir: stateDir,
+                    hostedRunning: hostedRunning,
+                    errSnapshot: errSnapshot
+                )
+            }.value
+            guard let self else { return }
+            self.latestSnapshot = snapshot
+            self.updateStatusButton(snapshot)
+            if checkFdaPrompt && !snapshot.fdaGranted && !self.promptedFdaThisSession {
+                self.promptedFdaThisSession = true
+                self.promptForFullDiskAccess(interactive: false)
             }
         }
     }
