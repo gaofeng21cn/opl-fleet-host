@@ -115,8 +115,13 @@ final class AppUpdaterTests: XCTestCase {
 
         XCTAssertTrue(updater.isConfigured)
         XCTAssertTrue(updater.canCheckForUpdates)
+        XCTAssertTrue(updater.hasAvailableUpdate)
         XCTAssertTrue(updater.supportsGentleScheduledUpdateReminders)
         XCTAssertEqual(updater.availableUpdateDisplayLabel, "v0.2.1")
+        XCTAssertEqual(
+            updater.tooltip(base: "Gemini Companion"),
+            "Gemini Companion · 发现新版本 v0.2.1"
+        )
 
         updater.checkForUpdates()
         XCTAssertEqual(triggered, 1)
@@ -133,6 +138,7 @@ final class AppUpdaterTests: XCTestCase {
             canCheckForUpdates: true,
             availableUpdateVersion: nil
         )
+        XCTAssertFalse(empty.hasAvailableUpdate)
         XCTAssertNil(empty.availableUpdateDisplayLabel)
     }
 

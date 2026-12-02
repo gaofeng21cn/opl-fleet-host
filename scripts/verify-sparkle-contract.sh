@@ -68,7 +68,9 @@ if grep -Fq 'brew upgrade --cask' "$ROOT_DIR/Sources/GeminiCompanion/MenuBarApp.
   echo "MenuBarApp.swift must not replace in-app updates with CLI upgrade hints." >&2
   exit 1
 fi
-grep -Fq 'SPUStandardUpdaterController' "$ROOT_DIR/Sources/GeminiCompanion/AppUpdater.swift"
+grep -Fq 'OPLMacMenuBarKit' "$ROOT_DIR/Sources/GeminiCompanion/AppUpdater.swift"
+grep -Fq 'OPLAppUpdater' "$ROOT_DIR/Sources/GeminiCompanion/AppUpdater.swift"
+grep -Fq 'opl-mac-menubar-kit' "$ROOT_DIR/Package.swift"
 grep -Fq 'checkForUpdates()' "$ROOT_DIR/Sources/GeminiCompanion/MenuBarApp.swift"
 
 # 4. Release workflow and manifest must invoke reusable macOS Sparkle release workflow and appcast.xml.

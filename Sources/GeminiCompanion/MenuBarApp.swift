@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import OPLMacMenuBarKit
 import ServiceManagement
 
 struct DaemonMeta: Decodable, Sendable {
@@ -604,18 +605,22 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         }
         if let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: "Gemini Companion") {
             img.isTemplate = true
-            button.image = img
+            button.image = OPLMenuBarUpdateBadge.badgedImage(
+                base: img,
+                hasUpdate: updater.hasAvailableUpdate
+            )
         }
         button.title = snapshot.runningCount > 0 ? " \(snapshot.runningCount)" : ""
 
-        let updateSuffix = updater.availableUpdateDisplayLabel.map { " · 可更新至 \($0)" } ?? ""
+        let baseTooltip: String
         if let err = snapshot.lastError, !snapshot.alive {
-            button.toolTip = "Gemini Companion · \(err)\(updateSuffix)"
+            baseTooltip = "Gemini Companion · \(err)"
         } else {
-            button.toolTip = snapshot.alive
-                ? "Gemini Companion · 运行中\(snapshot.runningCount > 0 ? "（\(snapshot.runningCount) 个活跃任务）" : "")\(updateSuffix)"
-                : "Gemini Companion · 已停止\(updateSuffix)"
+            baseTooltip = snapshot.alive
+                ? "Gemini Companion · 运行中\(snapshot.runningCount > 0 ? "（\(snapshot.runningCount) 个活跃任务）" : "")"
+                : "Gemini Companion · 已停止"
         }
+        button.toolTip = updater.tooltip(base: baseTooltip)
     }
 
     private func rebuildMenu(_ menu: NSMenu, snapshot: StatusSnapshot) {
@@ -641,11 +646,12 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
 
         if let updateLabel = updater.availableUpdateDisplayLabel {
             let updateBanner = NSMenuItem(
-                title: "⬆ 有可用更新（\(updateLabel)）— 点击更新...",
+                title: "发现新版本 \(updateLabel) — 立即更新…",
                 action: #selector(checkForUpdatesAction),
                 keyEquivalent: ""
             )
             updateBanner.target = self
+            updateBanner.image = OPLMenuBarUpdateBadge.dotImage(diameter: 6)
             menu.addItem(updateBanner)
         }
 
@@ -693,17 +699,13 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
             menu.addItem(stopItem)
         }
 
-        let updateItemTitle = updater.isConfigured
-            ? "检查更新...（\(updater.currentVersionLabel)）"
-            : "检查更新...（当前运行模式未启用应用内更新）"
-        let checkUpdateItem = NSMenuItem(
-            title: updateItemTitle,
+        OPLStatusMenuUpdateHelper.addUpdateItems(
+            to: menu,
+            updater: updater,
+            target: self,
             action: #selector(checkForUpdatesAction),
-            keyEquivalent: ""
+            includeBannerItem: false
         )
-        checkUpdateItem.target = self
-        checkUpdateItem.isEnabled = updater.isConfigured && updater.canCheckForUpdates
-        menu.addItem(checkUpdateItem)
 
         menu.addItem(NSMenuItem.separator())
 
