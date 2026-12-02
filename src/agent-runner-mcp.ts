@@ -109,10 +109,11 @@ function buildTools(backendIds: string[]) {
         },
         timeout_sec: {
           type: 'integer',
-          minimum: 5,
-          maximum: 3600,
-          title: '最长运行时间',
-          description: '任务最长运行秒数，默认 900 秒。',
+          minimum: 0,
+          maximum: 86400,
+          title: '可选最长运行时间',
+          description:
+            '可选硬超时秒数；默认 0（不设硬超时，由你通过 get_job_status 的 idle_sec/log_bytes 与输出尾部主动判断是否卡住，必要时用 cancel_job 或 codex_steer_thread 介入）；传入正整数（如 3600）则启用上限，最高 86400 秒。',
         },
       },
       required: ['backend', 'workdir', 'prompt'],
@@ -122,7 +123,7 @@ function buildTools(backendIds: string[]) {
   {
     name: 'get_job_status',
     title: '查看任务进度',
-    description: '查看任务状态、Codex 会话入口、最近输出以及项目改动摘要。',
+    description: '查看任务状态、已运行时长（elapsed_sec）、距上次输出空闲秒数（idle_sec）、日志字节数、Codex 会话入口与最近输出，用于主动判断是否卡住。',
     annotations: {
       readOnlyHint: true,
       destructiveHint: false,

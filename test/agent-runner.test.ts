@@ -1382,3 +1382,74 @@ rl.on('line', (line) => {
     fs.rmSync(stateDir, { recursive: true, force: true });
   }
 });
+
+test('startJob defaults to unlimited timeout (no 900s kill), exposes idle_sec/log_bytes, and honors explicit timeout_sec up to 86400', async () => {
+  const stateDir = `/tmp/opl-bridge-test-${process.pid}-timeout-policy`;
+  fs.rmSync(stateDir, { recursive: true, force: true });
+  fs.mkdirSync(stateDir, { recursive: true });
+  const cfgPath = path.join(stateDir, 'config.json');
+  const script = path.join(stateDir, 'echo-ok.sh');
+  fs.writeFileSync(script, '#!/bin/sh\necho "progress-tick"\n', { mode: 0o755 });
+  fs.writeFileSync(
+    cfgPath,
+    JSON.stringify({
+      backends: {
+        'tick-cli': {
+          label: 'Tick CLI',
+          binary: script,
+          args: ['{{prompt}}'],
+        },
+      },
+    }),
+    { mode: 0o600 },
+  );
+
+  const client = startMcpClient({
+    OPL_BRIDGE_STATE_DIR: stateDir,
+    OPL_COMPANION_CONFIG_PATH: cfgPath,
+    OPL_DAEMON_MODE: 'off',
+  });
+  try {
+    await client.call('initialize', { protocolVersion: '2024-11-05' });
+    const toolsResp = await client.call('tools/list');
+    const startTool = toolsResp.result.tools.find((t: any) => t.name === 'start_agent_job');
+    assert.equal(startTool.inputSchema.properties.timeout_sec.minimum, 0);
+    assert.equal(startTool.inputSchema.properties.timeout_sec.maximum, 86400);
+
+    const startDefault = await client.call('tools/call', {
+      name: 'start_agent_job',
+      arguments: { backend: 'tick-cli', workdir: stateDir, prompt: 'default-unlimited' },
+    });
+    const jobDefault = JSON.parse(startDefault.result.content[0].text);
+    assert.equal(jobDefault.timeout_sec, null);
+    assert.equal(typeof jobDefault.idle_sec, 'number');
+    assert.equal(typeof jobDefault.log_bytes, 'number');
+
+    const startZero = await client.call('tools/call', {
+      name: 'start_agent_job',
+      arguments: {
+        backend: 'tick-cli',
+        workdir: stateDir,
+        prompt: 'explicit-zero',
+        timeout_sec: 0,
+      },
+    });
+    const jobZero = JSON.parse(startZero.result.content[0].text);
+    assert.equal(jobZero.timeout_sec, null);
+
+    const startLong = await client.call('tools/call', {
+      name: 'start_agent_job',
+      arguments: {
+        backend: 'tick-cli',
+        workdir: stateDir,
+        prompt: 'long-cap',
+        timeout_sec: 7200,
+      },
+    });
+    const jobLong = JSON.parse(startLong.result.content[0].text);
+    assert.equal(jobLong.timeout_sec, 7200);
+  } finally {
+    await client.close();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});

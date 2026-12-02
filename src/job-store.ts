@@ -25,6 +25,8 @@ const DEFAULT_MAX_CONCURRENT = 32;
 const DEFAULT_MAX_HISTORY = 200;
 const DEFAULT_CODEX_IDLE_TIMEOUT_MS = 120_000;
 const DEFAULT_MAX_LOG_BYTES = 10 * 1024 * 1024;
+const DEFAULT_JOB_TIMEOUT_SEC = 0;
+const MAX_JOB_TIMEOUT_SEC = 86_400;
 
 export interface GitSummary {
   status_short: string;
@@ -52,6 +54,7 @@ export interface JobRecord {
   signal: NodeJS.Signals | null;
   started_at: string;
   finished_at: string | null;
+  timeout_sec?: number | null;
   log_path: string;
   meta_path: string;
   git_summary: GitSummary | null;
@@ -73,6 +76,9 @@ export interface JobPublicView {
   pid: number | null;
   exit_code: number | null;
   elapsed_sec: number;
+  idle_sec: number;
+  log_bytes: number;
+  timeout_sec: number | null;
   started_at: string;
   finished_at: string | null;
   git_summary: GitSummary | null;
@@ -112,6 +118,23 @@ interface AppServerRunnerState {
 function envPositiveInt(name: string, fallback: number): number {
   const raw = Number(process.env[name]);
   return Number.isInteger(raw) && raw > 0 ? raw : fallback;
+}
+
+function envNonNegativeInt(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') return fallback;
+  const num = Number(raw);
+  return Number.isInteger(num) && num >= 0 ? num : fallback;
+}
+
+function resolveEffectiveTimeoutSec(timeoutSec?: number): number | null {
+  if (timeoutSec === undefined || timeoutSec === null) {
+    const def = envNonNegativeInt('OPL_BRIDGE_DEFAULT_TIMEOUT_SEC', DEFAULT_JOB_TIMEOUT_SEC);
+    return def > 0 ? Math.max(5, Math.min(def, MAX_JOB_TIMEOUT_SEC)) : null;
+  }
+  const num = Number(timeoutSec);
+  if (!Number.isFinite(num) || num <= 0) return null;
+  return Math.max(5, Math.min(Math.round(num), MAX_JOB_TIMEOUT_SEC));
 }
 
 function ensureJobsDir(stateRoot: string, jobsDir: string): void {
@@ -407,7 +430,7 @@ export class JobManager {
     threadId,
     profile,
     extraArgs,
-    timeoutSec = 900,
+    timeoutSec,
   }: StartJobOptions): JobPublicView {
     if (!workdir || !path.isAbsolute(workdir)) {
       throw new Error('workdir must be an absolute path.');
@@ -432,6 +455,9 @@ export class JobManager {
     const metaPath = path.join(this.jobsDir, `${id}.json`);
     const normalizedThreadId = normalizeThreadId(threadId);
 
+    const effectiveTimeoutSec = resolveEffectiveTimeoutSec(timeoutSec);
+    const effectiveTimeoutMs = effectiveTimeoutSec === null ? null : effectiveTimeoutSec * 1000;
+
     const job: JobRecord = {
       id,
       backend,
@@ -452,6 +478,7 @@ export class JobManager {
       signal: null,
       started_at: new Date().toISOString(),
       finished_at: null,
+      timeout_sec: effectiveTimeoutSec,
       log_path: logPath,
       meta_path: metaPath,
       git_summary: null,
@@ -459,7 +486,6 @@ export class JobManager {
     };
 
     const childEnv = this._getChildEnv();
-    const effectiveTimeoutMs = Math.max(5, Math.min(Number(timeoutSec) || 900, 3600)) * 1000;
 
     if (useCodexAppServer) {
       return this._startCodexAppServerJob({
@@ -500,14 +526,16 @@ export class JobManager {
       child.stdin?.end(cmd.stdin);
     }
 
-    const timer = setTimeout(() => {
-      if (job.status === 'running') {
-        job.status = 'timed_out';
-        job.error = `Exceeded timeout of ${effectiveTimeoutMs / 1000}s`;
-        this._terminateChild(id, child);
-      }
-    }, effectiveTimeoutMs);
-    this.timers.set(id, timer);
+    if (effectiveTimeoutMs !== null) {
+      const timer = setTimeout(() => {
+        if (job.status === 'running') {
+          job.status = 'timed_out';
+          job.error = `Exceeded timeout of ${effectiveTimeoutMs / 1000}s`;
+          this._terminateChild(id, child);
+        }
+      }, effectiveTimeoutMs);
+      this.timers.set(id, timer);
+    }
 
     child.on('error', (err) => {
       this._clearTimer(id);
@@ -548,7 +576,7 @@ export class JobManager {
     job: JobRecord;
     prompt: string;
     childEnv: NodeJS.ProcessEnv;
-    effectiveTimeoutMs: number;
+    effectiveTimeoutMs: number | null;
   }): JobPublicView {
     const client = this._getSharedCodexClient(childEnv);
     const maxLogBytes = envPositiveInt('OPL_BRIDGE_MAX_LOG_BYTES', DEFAULT_MAX_LOG_BYTES);
@@ -559,14 +587,16 @@ export class JobManager {
     this.appServerRunners.set(job.id, runnerState);
     this._persistMeta(job);
 
-    const timer = setTimeout(() => {
-      if (job.status === 'running') {
-        job.status = 'timed_out';
-        job.error = `Exceeded timeout of ${effectiveTimeoutMs / 1000}s`;
-        void this._interruptAppServerRunner(job.id);
-      }
-    }, effectiveTimeoutMs);
-    this.timers.set(job.id, timer);
+    if (effectiveTimeoutMs !== null) {
+      const timer = setTimeout(() => {
+        if (job.status === 'running') {
+          job.status = 'timed_out';
+          job.error = `Exceeded timeout of ${effectiveTimeoutMs / 1000}s`;
+          void this._interruptAppServerRunner(job.id);
+        }
+      }, effectiveTimeoutMs);
+      this.timers.set(job.id, timer);
+    }
 
     void (async () => {
       try {
@@ -796,6 +826,17 @@ export class JobManager {
   _publicView(job: JobRecord): JobPublicView {
     const endMs = job.finished_at ? Date.parse(job.finished_at) : Date.now();
     const elapsedSec = Math.max(0, Math.round((endMs - Date.parse(job.started_at)) / 1000));
+    let logBytes = 0;
+    let idleSec = job.status === 'running' ? elapsedSec : 0;
+    try {
+      const st = fs.statSync(job.log_path);
+      logBytes = st.size;
+      if (job.status === 'running' && st.size > 0) {
+        idleSec = Math.max(0, Math.round((Date.now() - st.mtimeMs) / 1000));
+      }
+    } catch {
+      // Log file may not exist yet or was pruned.
+    }
     return {
       id: job.id,
       backend: job.backend,
@@ -811,6 +852,9 @@ export class JobManager {
       pid: job.pid,
       exit_code: job.exit_code,
       elapsed_sec: elapsedSec,
+      idle_sec: idleSec,
+      log_bytes: logBytes,
+      timeout_sec: job.timeout_sec ?? null,
       started_at: job.started_at,
       finished_at: job.finished_at,
       git_summary: job.git_summary,
