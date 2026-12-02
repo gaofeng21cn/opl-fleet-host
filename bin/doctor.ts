@@ -121,30 +121,69 @@ console.log(`macOS Version : ${macVer.ok ? macVer.stdout : 'unknown'}`);
 console.log(`Node.js       : ${process.version} (${process.execPath}) [${formatNodeVersionStatus(process.version)}]`);
 console.log(`Repo Path     : ${REPO_DIR}\n`);
 
-console.log('1) 桌面操控（优先 cua-driver，缺省时使用 DSH）');
+console.log('1) 桌面与浏览器操控（Cua Driver / 自定义桌面 MCP）');
+const customDesktopBinRaw = process.env.OPL_DESKTOP_MCP_BIN;
+const customDesktopBin = customDesktopBinRaw
+  ? resolveExecutable('OPL_DESKTOP_MCP_BIN', customDesktopBinRaw)
+  : null;
+if (customDesktopBinRaw) {
+  console.log(
+    `   - custom MCP (OPL_DESKTOP_MCP_BIN) : ${customDesktopBin ? `FOUND (${customDesktopBin})` : `NOT EXECUTABLE (${customDesktopBinRaw})`}`,
+  );
+}
 const cuaBin = resolveExecutable('CUA_DRIVER_BIN', 'cua-driver');
 const dshBin = resolveExecutable('DSH_BIN', 'dsh');
-console.log(`   - cua-driver (Recommended): ${cuaBin ? `FOUND (${cuaBin})` : 'NOT FOUND'}`);
+console.log(`   - cua-driver (Recommended) : ${cuaBin ? `FOUND (${cuaBin})` : 'NOT FOUND'}`);
 if (cuaBin) {
   const doc = runSafe(cuaBin, ['permissions', 'status'], 6000);
   console.log(
-    `     cua-driver permissions  : ${doc.ok ? doc.stdout.replace(/\s+/g, ' ') : `WARN (${doc.stderr || doc.stdout || 'run cua-driver permissions grant'})`}`,
+    `     cua-driver permissions   : ${doc.ok ? doc.stdout.replace(/\s+/g, ' ') : `WARN (${doc.stderr || doc.stdout || 'run cua-driver permissions grant'})`}`,
   );
 }
-console.log(`   - dsh (Fallback cua-mcp)  : ${dshBin ? `FOUND (${dshBin})` : 'NOT FOUND'}`);
 if (dshBin) {
   const ver = runSafe(dshBin, ['--version'], 4000);
-  console.log(`     dsh version             : ${ver.ok ? ver.stdout : 'unknown'}`);
+  console.log(`   - dsh (可选兼容回退)       : FOUND (${dshBin}${ver.ok && ver.stdout ? `, ${ver.stdout}` : ''})`);
 }
 
 const daemonStatus = await pingDaemon();
 const companionAppPath = '/Applications/Gemini Companion.app';
 const companionInstalled = fs.existsSync(companionAppPath);
 const companionRunning = runSafe('/usr/bin/pgrep', ['-x', 'GeminiCompanion']).ok;
-console.log('\n2) 独立后台守护进程与状态栏伴侣（opl-agent-daemon · 规避双层沙盒）');
-console.log(
-  `   - Gemini Companion.app : ${companionInstalled ? 'INSTALLED' : 'NOT INSTALLED'} (${companionAppPath}) · ${companionRunning ? 'RUNNING' : 'NOT RUNNING'}`,
+const companionPlist = path.join(companionAppPath, 'Contents', 'Info.plist');
+const bundledCompanionDir = path.join(companionAppPath, 'Contents', 'Resources', 'companion');
+const bundledDesktopScript = path.join(bundledCompanionDir, 'bin', 'desktop-mcp.sh');
+const bundledRunnerScript = path.join(bundledCompanionDir, 'bin', 'agent-runner-mcp.sh');
+const hasBundledRuntime =
+  fs.existsSync(path.join(bundledCompanionDir, 'src', 'agent-daemon.ts')) &&
+  fs.existsSync(bundledRunnerScript);
+const hasSparkleFramework = fs.existsSync(
+  path.join(companionAppPath, 'Contents', 'Frameworks', 'Sparkle.framework'),
 );
+let appVersionLabel = '';
+let appFeedUrl = '';
+if (companionInstalled && fs.existsSync(companionPlist)) {
+  const shortVer = runSafe('/usr/bin/plutil', ['-extract', 'CFBundleShortVersionString', 'raw', companionPlist]);
+  const buildVer = runSafe('/usr/bin/plutil', ['-extract', 'CFBundleVersion', 'raw', companionPlist]);
+  const feedRes = runSafe('/usr/bin/plutil', ['-extract', 'SUFeedURL', 'raw', companionPlist]);
+  if (shortVer.ok && shortVer.stdout) {
+    appVersionLabel = ` v${shortVer.stdout}${buildVer.ok && buildVer.stdout ? ` (${buildVer.stdout})` : ''}`;
+  }
+  if (feedRes.ok && feedRes.stdout) {
+    appFeedUrl = feedRes.stdout;
+  }
+}
+console.log('\n2) 独立后台守护进程与状态栏伴侣（opl-agent-daemon · 规避沙盒隔离）');
+console.log(
+  `   - Gemini Companion.app : ${companionInstalled ? 'INSTALLED' : 'NOT INSTALLED'}${appVersionLabel} (${companionAppPath}) · ${companionRunning ? 'RUNNING' : 'NOT RUNNING'}`,
+);
+if (companionInstalled) {
+  console.log(
+    `   - 自包含运行时载荷     : ${hasBundledRuntime ? 'EMBEDDED (Contents/Resources/companion)' : 'LEGACY (external repo)'}`,
+  );
+  console.log(
+    `   - Sparkle 2 自动更新   : ${hasSparkleFramework && appFeedUrl ? `READY (${appFeedUrl})` : 'NOT CONFIGURED'}`,
+  );
+}
 if (daemonStatus.running) {
   console.log(
     `   - daemon               : RUNNING (pid=${daemonStatus.pid}, transport=${daemonStatus.transport}, version=${daemonStatus.version})`,
@@ -155,27 +194,42 @@ if (daemonStatus.running) {
   );
 }
 
-console.log('\n3) 本机任务助手（异步执行，Codex 使用 codex app-server）');
+console.log('\n3) 本机编码助手后端（异步执行，Codex 默认使用 codex app-server）');
 for (const b of getBackendStatusList()) {
+  if (b.optional && !b.available) continue;
+  const tag = b.custom ? ' [custom]' : '';
   console.log(
-    `   - ${b.id.padEnd(7)} : ${b.available ? `FOUND (${b.binary_path})` : `NOT FOUND (set ${b.env_override} or install)`}`,
+    `   - ${(b.id + tag).padEnd(14)} : ${b.available ? `FOUND (${b.binary_path})` : `NOT FOUND (set ${b.env_override} or install)`}`,
   );
 }
 
 const gw = inspectGatewayConfig();
-console.log('\n3b) OPL Gateway API Key 就绪检查（对齐 opl-dsh）');
-console.log(`   - 配置文件               : ${gw.config_path} (${gw.config_exists ? 'FOUND' : '未创建'})`);
-console.log(`   - 默认 Gateway 地址      : ${gw.default_base_url}`);
+console.log('\n3b) 可选网关覆写与后端配置（默认继承各 CLI 本机配置）');
 console.log(
-  `   - claude (强制 Gateway)  : ${gw.claude_gateway_ready ? `READY (${gw.claude_base_url})` : 'BLOCKED（需配置 OPL_GATEWAY_CLAUDE_API_KEY 或 gateway.json）'}`,
+  `   - 配置文件               : ${gw.config_path} (${gw.config_exists ? 'FOUND' : '未创建，默认继承本机认证'})`,
+);
+if (gw.default_base_url) {
+  console.log(`   - 默认网关地址           : ${gw.default_base_url}`);
+}
+let claudeSummary = '原生模式（继承本机 Claude Code 认证与环境）';
+if (gw.claude_gateway_override) {
+  claudeSummary = gw.claude_base_url
+    ? `CUSTOM OVERRIDE (${gw.claude_base_url})`
+    : 'CUSTOM API KEY（官方/默认端点）';
+} else if (gw.claude_require_gateway) {
+  claudeSummary =
+    'BLOCKED（已开启强制网关保护，需配置 OPL_GATEWAY_CLAUDE_API_KEY 与网关地址，或取消 OPL_CLAUDE_REQUIRE_GATEWAY）';
+}
+console.log(`   - claude                 : ${claudeSummary}`);
+console.log(
+  `   - codex                  : ${gw.codex_gateway_override ? `CUSTOM OVERRIDE (${gw.codex_base_url || '官方端点'})` : '原生模式（继承 ~/.codex/config.toml 与系统钥匙串）'}`,
 );
 console.log(
-  `   - agy (Gateway 覆写)     : ${gw.agy_gateway_override ? `EXPLICIT (${gw.agy_base_url})` : '继承本机 Antigravity 桌面配置'}`,
+  `   - agy                    : ${gw.agy_gateway_override ? `CUSTOM OVERRIDE (${gw.agy_base_url || '默认端点'})` : '原生模式（继承本机 Antigravity 配置）'}`,
 );
-console.log(
-  `   - codex                  : ${gw.codex_gateway_override ? 'EXPLICIT API KEY' : '继承 ~/.codex/config.toml + 钥匙串（由 opl-dsh 配置）'}`,
-);
-console.log(`   - dsh                    : 继承 ~/.dsh OPL Gateway 账户`);
+if (gw.custom_backends.length > 0) {
+  console.log(`   - 自定义 CLI 后端        : ${gw.custom_backends.join(', ')}`);
+}
 
 console.log('\n4) MCP 非交互启动检查');
 const runnerScript = path.join(REPO_DIR, 'bin', 'agent-runner-mcp.sh');
@@ -207,21 +261,28 @@ if (desktopHandshake.ok) {
   console.log(`   - desktop-mcp.sh      : FAIL (${desktopHandshake.error})`);
 }
 
-console.log('\n5) Gemini for Mac Local MCP 配置\n');
-console.log('   [MCP #1] 桌面操控');
-console.log('   - Server Name : OPL Desktop Control');
-console.log('   - Description : Background macOS desktop & CDP browser control via Cua Driver');
-console.log(`   - Command     : ${desktopScript}`);
+const recommendedDesktopScript = hasBundledRuntime && fs.existsSync(bundledDesktopScript)
+  ? bundledDesktopScript
+  : desktopScript;
+const recommendedRunnerScript = hasBundledRuntime && fs.existsSync(bundledRunnerScript)
+  ? bundledRunnerScript
+  : runnerScript;
+
+console.log('\n5) Gemini for Mac Local MCP 推荐配置\n');
+console.log('   [MCP #1] 桌面与浏览器操控');
+console.log('   - Server Name : Desktop Control');
+console.log('   - Description : Background macOS desktop & CDP browser control (Cua Driver or custom stdio MCP)');
+console.log(`   - Command     : ${recommendedDesktopScript}`);
 console.log('   - Sandbox     : 先用 Default mode（若遇 socket EPERM 再切 Custom Access）\n');
 
-console.log('   [MCP #2] 本机任务助手');
-console.log('   - Server Name : OPL Agent Runner');
-console.log('   - Description : Host-daemon runner for Codex (app-server), DSH, Antigravity, and Claude Code');
-console.log(`   - Command     : ${runnerScript}`);
+console.log('   [MCP #2] 本地编程助手派活');
+console.log('   - Server Name : Agent Runner');
+console.log('   - Description : Host-daemon runner for local coding CLIs (Codex app-server, Claude Code, Antigravity, and custom CLIs)');
+console.log(`   - Command     : ${recommendedRunnerScript}`);
 console.log('   - Sandbox     : Custom Access 放行 /tmp/opl-gemini-companion（走宿主机守护进程即可，目录由 OPL_DAEMON_ALLOWED_ROOTS 守卫）');
 console.log('   - Approval    : 重载并新开对话后开启 Allow always\n');
 
-if (!cuaBin) {
-  console.log('Tip: Install Cua Spaces (recommended for macOS 26+) or standalone Cua Driver:');
+if (!cuaBin && !customDesktopBin) {
+  console.log('Tip: Install Cua Driver (recommended for desktop & CDP browser control) or set OPL_DESKTOP_MCP_BIN:');
   console.log('     /bin/bash -c "$(curl -fsSL https://cua.ai/driver/install.sh)"');
 }

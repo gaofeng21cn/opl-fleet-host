@@ -4,21 +4,44 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  verify:
+  macos:
     runs-on: macos-latest
+    timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          node-version: '22'
-      - name: Install devDependencies for typecheck
-        run: npm install --no-package-lock
-      - name: Run TypeScript typecheck
-        run: npm run typecheck
-      - name: Run unit tests
-        run: npm test
-      - name: Build macOS menu bar app
-        run: sh bin/build-menubar.sh
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+
+      - name: Toolchain
+        run: |
+          sw_vers
+          xcodebuild -version
+          xcrun swift --version
+          node --version
+
+      - name: Lint shell scripts and run TypeScript tests
+        run: |
+          sh -n bin/*.sh
+          zsh -n scripts/*.sh
+          npm test
+
+      - name: Build, test, and verify Sparkle self-contained bundle
+        run: |
+          swift test
+          ./scripts/build-app.sh --configuration release
+          ./scripts/verify-sparkle-contract.sh "dist/Gemini Companion.app"

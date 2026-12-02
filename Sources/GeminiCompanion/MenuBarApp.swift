@@ -2,7 +2,7 @@ import AppKit
 import Foundation
 import ServiceManagement
 
-struct DaemonMeta: Decodable {
+struct DaemonMeta: Decodable, Sendable {
     let pid: Int?
     let version: String?
     let started_at: String?
@@ -11,7 +11,7 @@ struct DaemonMeta: Decodable {
     let allowed_roots: String?
 }
 
-struct JobMeta: Decodable {
+struct JobMeta: Decodable, Sendable {
     let id: String
     let backend: String?
     let status: String?
@@ -19,13 +19,27 @@ struct JobMeta: Decodable {
     let started_at: String?
 }
 
-enum DesktopDriverState {
+enum DesktopDriverState: Sendable {
+    case custom(path: String)
     case cuaDriver(path: String)
     case dshFallback(path: String)
     case missing
 }
 
-struct StatusSnapshot {
+enum RuntimeSourceKind: String, Sendable {
+    case envOverride = "环境变量"
+    case bundled = "App 内置"
+    case infoPlist = "配置目录"
+    case repoParent = "开发仓库"
+    case fallback = "默认路径"
+}
+
+struct RuntimeLocation: Sendable {
+    let path: String
+    let source: RuntimeSourceKind
+}
+
+struct StatusSnapshot: Sendable {
     let meta: DaemonMeta?
     let alive: Bool
     let isAppHosted: Bool
@@ -47,11 +61,13 @@ struct StatusSnapshot {
     )
 }
 
+@MainActor
 final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
-    private var statusItem: NSStatusItem!
+    private var statusItem: NSStatusItem?
     private let statusMenu = NSMenu()
     private var timer: Timer?
     private var hostedDaemon: Process?
+    private var hostedDaemonPid: Int32?
     private var daemonStartedAt: Date?
     private var consecutiveCrashCount = 0
     private var intentionalStop = false
@@ -60,9 +76,9 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
     private var lastStartError: String?
     private var latestSnapshot: StatusSnapshot = .empty
 
-    private let statusQueue = DispatchQueue(label: "com.opl.gemini-companion.status", qos: .utility)
+    private let updater: AppUpdater
     private let stateDir: String
-    private let repoDir: String
+    private let runtimeLocation: RuntimeLocation
     private let allowedRoots: String
     private let launchAgentLabel = "com.opl.agent-daemon"
 
@@ -71,42 +87,57 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         let home = NSHomeDirectory()
         self.stateDir = env["OPL_BRIDGE_STATE_DIR"] ?? "/tmp/opl-gemini-companion"
         self.allowedRoots = env["OPL_DAEMON_ALLOWED_ROOTS"] ?? home
-        self.repoDir = OPLGeminiCompanionMenuDelegate.resolveRepoDir(env: env, home: home)
+        self.runtimeLocation = Self.resolveRuntimeLocation(env: env, home: home)
+        self.updater = AppUpdater()
         super.init()
+        self.updater.onStateChange = { [weak self] in
+            guard let self else { return }
+            self.updateStatusButton(self.latestSnapshot)
+        }
     }
 
-    private static func resolveRepoDir(env: [String: String], home: String) -> String {
+    private static func resolveRuntimeLocation(env: [String: String], home: String) -> RuntimeLocation {
         let fm = FileManager.default
         if let explicitRepo = env["OPL_BRIDGE_REPO_DIR"], !explicitRepo.isEmpty {
-            return explicitRepo
+            return RuntimeLocation(path: explicitRepo, source: .envOverride)
+        }
+        if let resourcePath = Bundle.main.resourcePath {
+            let bundledCompanion = "\(resourcePath)/companion"
+            if fm.fileExists(atPath: "\(bundledCompanion)/src/agent-daemon.ts") {
+                return RuntimeLocation(path: bundledCompanion, source: .bundled)
+            }
         }
         if let plistRepo = Bundle.main.object(forInfoDictionaryKey: "OPLCompanionRepoDir") as? String,
            !plistRepo.isEmpty,
            fm.fileExists(atPath: "\(plistRepo)/src/agent-daemon.ts") {
-            return plistRepo
+            return RuntimeLocation(path: plistRepo, source: .infoPlist)
         }
         let bundleParent = URL(fileURLWithPath: Bundle.main.bundlePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .path
         if fm.fileExists(atPath: "\(bundleParent)/src/agent-daemon.ts") {
-            return bundleParent
+            return RuntimeLocation(path: bundleParent, source: .repoParent)
         }
-        return "\(home)/workspace/app/opl-gemini-companion"
+        return RuntimeLocation(path: "\(home)/workspace/app/opl-gemini-companion", source: .fallback)
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        item.menu = statusMenu
         statusMenu.delegate = self
-        statusItem.menu = statusMenu
+        statusItem = item
+        updateStatusButton(latestSnapshot)
 
         // Start App-hosted daemon so child agents inherit this .app's TCC permissions
         ensureHostedDaemonRunning()
         refreshStatusAsync(checkFdaPrompt: true)
 
         timer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
-            self?.refreshStatusAsync(checkFdaPrompt: false)
+            Task { @MainActor [weak self] in
+                self?.refreshStatusAsync(checkFdaPrompt: false)
+            }
         }
     }
 
@@ -125,6 +156,7 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
             }
         }
         hostedDaemon = nil
+        hostedDaemonPid = nil
     }
 
     func menuWillOpen(_ menu: NSMenu) {
@@ -132,7 +164,7 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         refreshStatusAsync(checkFdaPrompt: false)
     }
 
-    private func probeNodeVersion(_ path: String) -> (major: Int, minor: Int)? {
+    nonisolated private static func probeNodeVersion(_ path: String) -> (major: Int, minor: Int)? {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: path)
         proc.arguments = ["-p", "process.versions.node"]
@@ -155,7 +187,7 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         return (major, minor)
     }
 
-    private func resolveNodeBinary() -> (path: String, tsFlags: [String])? {
+    nonisolated private static func resolveNodeBinary() -> (path: String, tsFlags: [String])? {
         let fm = FileManager.default
         let env = ProcessInfo.processInfo.environment
         let home = NSHomeDirectory()
@@ -196,13 +228,13 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         return nil
     }
 
-    private func isPidAlive(_ pid: Int) -> Bool {
+    nonisolated private static func isPidAlive(_ pid: Int) -> Bool {
         guard pid > 0 else { return false }
         if kill(Int32(pid), 0) == 0 { return true }
         return errno == EPERM
     }
 
-    private func loadDaemonMeta() -> (DaemonMeta?, Bool) {
+    nonisolated private static func loadDaemonMeta(stateDir: String) -> (DaemonMeta?, Bool) {
         let metaURL = URL(fileURLWithPath: "\(stateDir)/daemon.json")
         guard let data = try? Data(contentsOf: metaURL),
               let meta = try? JSONDecoder().decode(DaemonMeta.self, from: data),
@@ -212,9 +244,8 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         return (meta, isPidAlive(pid))
     }
 
-    private func hasFullDiskAccess() -> Bool {
+    nonisolated private static func hasFullDiskAccess() -> Bool {
         let home = NSHomeDirectory()
-        // Use real open() probes on TCC-protected paths (access() alone can be misleading).
         let fileProbes = [
             "\(home)/Library/Application Support/com.apple.TCC/TCC.db",
             "/Library/Application Support/com.apple.TCC/TCC.db",
@@ -233,7 +264,7 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         return false
     }
 
-    private func bootoutLegacyLaunchAgentSync() {
+    nonisolated private static func bootoutLegacyLaunchAgentSync(launchAgentLabel: String) {
         let uid = getuid()
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/bin/launchctl")
@@ -248,24 +279,25 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         if let proc = hostedDaemon, proc.isRunning {
             return
         }
-        statusQueue.async { [weak self] in
-            guard let self else { return }
-            let (existingMeta, existingAlive) = self.loadDaemonMeta()
+        let stateDir = self.stateDir
+        let label = self.launchAgentLabel
+        Task.detached(priority: .utility) { [weak self] in
+            let (existingMeta, existingAlive) = Self.loadDaemonMeta(stateDir: stateDir)
             if existingAlive, let existingPid = existingMeta?.pid {
-                self.bootoutLegacyLaunchAgentSync()
+                Self.bootoutLegacyLaunchAgentSync(launchAgentLabel: label)
                 kill(Int32(existingPid), SIGTERM)
                 let deadline = Date().addingTimeInterval(1.0)
-                while self.isPidAlive(existingPid) && Date() < deadline {
+                while Self.isPidAlive(existingPid) && Date() < deadline {
                     usleep(50_000)
                 }
             }
-            DispatchQueue.main.async {
-                self.startHostedDaemon()
+            await MainActor.run {
+                self?.startHostedDaemon()
             }
         }
     }
 
-    private func rotateLogIfNeeded(_ logPath: String, maxBytes: UInt64 = 5 * 1024 * 1024) {
+    nonisolated private static func rotateLogIfNeeded(_ logPath: String, maxBytes: UInt64 = 5 * 1024 * 1024) {
         let fm = FileManager.default
         if let attrs = try? fm.attributesOfItem(atPath: logPath),
            let size = attrs[.size] as? UInt64,
@@ -285,19 +317,23 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         if let proc = hostedDaemon, proc.isRunning {
             return
         }
-        statusQueue.async { [weak self] in
-            guard let self else { return }
+        let runtimeDir = self.runtimeLocation.path
+        let stateDir = self.stateDir
+
+        Task.detached(priority: .utility) { [weak self] in
             let fm = FileManager.default
-            let daemonScript = "\(self.repoDir)/src/agent-daemon.ts"
+            let daemonScript = "\(runtimeDir)/src/agent-daemon.ts"
             guard fm.fileExists(atPath: daemonScript) else {
-                DispatchQueue.main.async {
+                await MainActor.run {
+                    guard let self else { return }
                     self.lastStartError = "未找到守护进程源码：\(daemonScript)"
                     self.refreshStatusAsync(checkFdaPrompt: false)
                 }
                 return
             }
-            guard let nodeResolved = self.resolveNodeBinary() else {
-                DispatchQueue.main.async {
+            guard let nodeResolved = Self.resolveNodeBinary() else {
+                await MainActor.run {
+                    guard let self else { return }
                     self.lastStartError = "未找到兼容的 Node.js（需要 >= 22.18 或 >= 22.6）"
                     self.refreshStatusAsync(checkFdaPrompt: false)
                 }
@@ -305,127 +341,160 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
             }
 
             try? fm.createDirectory(
-                atPath: self.stateDir,
+                atPath: stateDir,
                 withIntermediateDirectories: true,
                 attributes: [.posixPermissions: 0o700]
             )
-            try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: self.stateDir)
+            try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: stateDir)
 
-            let outPath = "\(self.stateDir)/daemon.out.log"
-            let errPath = "\(self.stateDir)/daemon.err.log"
-            self.rotateLogIfNeeded(outPath)
-            self.rotateLogIfNeeded(errPath)
+            let outPath = "\(stateDir)/daemon.out.log"
+            let errPath = "\(stateDir)/daemon.err.log"
+            Self.rotateLogIfNeeded(outPath)
+            Self.rotateLogIfNeeded(errPath)
 
-            DispatchQueue.main.async { [weak self] in
+            await MainActor.run {
                 guard let self else { return }
-                if let existing = self.hostedDaemon, existing.isRunning {
-                    return
-                }
-                let proc = Process()
-                proc.executableURL = URL(fileURLWithPath: nodeResolved.path)
-                proc.arguments = nodeResolved.tsFlags + [daemonScript]
-                proc.currentDirectoryURL = URL(fileURLWithPath: self.repoDir)
-
-                let home = NSHomeDirectory()
-                var env = ProcessInfo.processInfo.environment
-                env["HOME"] = home
-                env["OPL_USER_HOME"] = home
-                env["OPL_BRIDGE_STATE_DIR"] = self.stateDir
-                env["OPL_DAEMON_ALLOWED_ROOTS"] = self.allowedRoots
-                env["PATH"] = "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:\(env["PATH"] ?? "")"
-                proc.environment = env
-
-                let outHandle = FileHandle(forWritingAtPath: outPath)
-                if let outHandle {
-                    outHandle.seekToEndOfFile()
-                    proc.standardOutput = outHandle
-                }
-                let errHandle = FileHandle(forWritingAtPath: errPath)
-                if let errHandle {
-                    errHandle.seekToEndOfFile()
-                    proc.standardError = errHandle
-                }
-
-                self.intentionalStop = false
-                let launchedAt = Date()
-                proc.terminationHandler = { [weak self] terminated in
-                    DispatchQueue.main.async {
-                        guard let self else { return }
-                        if self.hostedDaemon === terminated {
-                            self.hostedDaemon = nil
-                        }
-                        self.refreshStatusAsync(checkFdaPrompt: false)
-                        guard !self.intentionalStop else { return }
-
-                        let uptime = Date().timeIntervalSince(launchedAt)
-                        if uptime >= 30.0 {
-                            self.consecutiveCrashCount = 1
-                        } else {
-                            self.consecutiveCrashCount += 1
-                        }
-                        if self.consecutiveCrashCount > 5 {
-                            self.lastStartError = "后台服务连续异常退出，已暂停自动重启（请查看日志或点重启服务）"
-                            self.refreshStatusAsync(checkFdaPrompt: false)
-                            return
-                        }
-                        let delay = min(30.0, pow(2.0, Double(self.consecutiveCrashCount)))
-                        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-                            guard let self, !self.intentionalStop else { return }
-                            self.startHostedDaemon()
-                        }
-                    }
-                }
-
-                do {
-                    try proc.run()
-                    try? outHandle?.close()
-                    try? errHandle?.close()
-                    self.hostedDaemon = proc
-                    self.daemonStartedAt = launchedAt
-                    self.lastStartError = nil
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-                        self?.refreshStatusAsync(checkFdaPrompt: false)
-                    }
-                } catch {
-                    try? outHandle?.close()
-                    try? errHandle?.close()
-                    self.hostedDaemon = nil
-                    self.lastStartError = "启动守护进程失败：\(error.localizedDescription)"
-                    self.refreshStatusAsync(checkFdaPrompt: false)
-                }
+                self.launchDaemonProcess(
+                    nodePath: nodeResolved.path,
+                    tsFlags: nodeResolved.tsFlags,
+                    daemonScript: daemonScript,
+                    runtimeDir: runtimeDir,
+                    outPath: outPath,
+                    errPath: errPath
+                )
             }
         }
     }
 
-    private func stopHostedDaemon(completion: (() -> Void)? = nil) {
+    private func launchDaemonProcess(
+        nodePath: String,
+        tsFlags: [String],
+        daemonScript: String,
+        runtimeDir: String,
+        outPath: String,
+        errPath: String
+    ) {
+        if let existing = hostedDaemon, existing.isRunning {
+            return
+        }
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: nodePath)
+        proc.arguments = tsFlags + [daemonScript]
+        proc.currentDirectoryURL = URL(fileURLWithPath: runtimeDir)
+
+        let home = NSHomeDirectory()
+        var env = ProcessInfo.processInfo.environment
+        env["HOME"] = home
+        env["OPL_USER_HOME"] = home
+        env["OPL_BRIDGE_STATE_DIR"] = stateDir
+        env["OPL_DAEMON_ALLOWED_ROOTS"] = allowedRoots
+        env["OPL_COMPANION_RUNTIME_DIR"] = runtimeDir
+        env["PATH"] = "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:\(env["PATH"] ?? "")"
+        proc.environment = env
+
+        let outHandle = FileHandle(forWritingAtPath: outPath)
+        if let outHandle {
+            outHandle.seekToEndOfFile()
+            proc.standardOutput = outHandle
+        }
+        let errHandle = FileHandle(forWritingAtPath: errPath)
+        if let errHandle {
+            errHandle.seekToEndOfFile()
+            proc.standardError = errHandle
+        }
+
+        intentionalStop = false
+        let launchedAt = Date()
+        proc.terminationHandler = { [weak self] terminated in
+            let terminatedPid = terminated.processIdentifier
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if self.hostedDaemonPid == terminatedPid {
+                    self.hostedDaemon = nil
+                    self.hostedDaemonPid = nil
+                }
+                self.refreshStatusAsync(checkFdaPrompt: false)
+                guard !self.intentionalStop else { return }
+
+                let uptime = Date().timeIntervalSince(launchedAt)
+                if uptime >= 30.0 {
+                    self.consecutiveCrashCount = 1
+                } else {
+                    self.consecutiveCrashCount += 1
+                }
+                if self.consecutiveCrashCount > 5 {
+                    self.lastStartError = "后台服务连续异常退出，已暂停自动重启（请查看日志或点重启服务）"
+                    self.refreshStatusAsync(checkFdaPrompt: false)
+                    return
+                }
+                let delay = min(30.0, pow(2.0, Double(self.consecutiveCrashCount)))
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                    guard let self, !self.intentionalStop else { return }
+                    self.startHostedDaemon()
+                }
+            }
+        }
+
+        do {
+            try proc.run()
+            try? outHandle?.close()
+            try? errHandle?.close()
+            hostedDaemon = proc
+            hostedDaemonPid = proc.processIdentifier
+            daemonStartedAt = launchedAt
+            lastStartError = nil
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                self?.refreshStatusAsync(checkFdaPrompt: false)
+            }
+        } catch {
+            try? outHandle?.close()
+            try? errHandle?.close()
+            hostedDaemon = nil
+            hostedDaemonPid = nil
+            lastStartError = "启动守护进程失败：\(error.localizedDescription)"
+            refreshStatusAsync(checkFdaPrompt: false)
+        }
+    }
+
+    private func stopHostedDaemon(completion: (@MainActor () -> Void)? = nil) {
         intentionalStop = true
-        let procToStop = hostedDaemon
+        let pidToStop = hostedDaemon?.isRunning == true ? hostedDaemon?.processIdentifier : nil
+        if let proc = hostedDaemon, proc.isRunning {
+            proc.terminate()
+        }
         hostedDaemon = nil
+        hostedDaemonPid = nil
         daemonStartedAt = nil
 
-        statusQueue.async { [weak self] in
-            guard let self else { return }
-            if let proc = procToStop, proc.isRunning {
-                proc.terminate()
+        let label = self.launchAgentLabel
+        Task.detached(priority: .utility) {
+            if let pid = pidToStop, pid > 0 {
                 let deadline = Date().addingTimeInterval(1.5)
-                while proc.isRunning && Date() < deadline {
+                while Self.isPidAlive(Int(pid)) && Date() < deadline {
                     usleep(40_000)
                 }
-                if proc.isRunning {
-                    kill(proc.processIdentifier, SIGKILL)
+                if Self.isPidAlive(Int(pid)) {
+                    kill(pid, SIGKILL)
                     usleep(150_000)
                 }
             }
-            self.bootoutLegacyLaunchAgentSync()
-            DispatchQueue.main.async {
+            Self.bootoutLegacyLaunchAgentSync(launchAgentLabel: label)
+            await MainActor.run {
                 completion?()
             }
         }
     }
 
-    private func detectDesktopDriver() -> DesktopDriverState {
+    nonisolated private static func detectDesktopDriver() -> DesktopDriverState {
         let home = NSHomeDirectory()
         let fm = FileManager.default
+        let env = ProcessInfo.processInfo.environment
+        if let customBin = env["OPL_DESKTOP_MCP_BIN"], !customBin.isEmpty, fm.isExecutableFile(atPath: customBin) {
+            return .custom(path: customBin)
+        }
         let cuaCandidates = [
             "\(home)/.local/bin/cua-driver",
             "/Applications/CuaDriver.app/Contents/MacOS/cua-driver",
@@ -446,7 +515,7 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         return .missing
     }
 
-    private func loadRecentJobs(limit: Int = 5) -> (running: Int, recent: [JobMeta]) {
+    nonisolated private static func loadRecentJobs(stateDir: String, limit: Int = 5) -> (running: Int, recent: [JobMeta]) {
         let jobsDir = "\(stateDir)/jobs"
         guard let files = try? FileManager.default.contentsOfDirectory(atPath: jobsDir) else {
             return (0, [])
@@ -464,26 +533,40 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         return (running, Array(jobs.prefix(limit)))
     }
 
+    nonisolated private static func collectSnapshot(
+        stateDir: String,
+        hostedRunning: Bool,
+        errSnapshot: String?
+    ) -> StatusSnapshot {
+        let (meta, alive) = loadDaemonMeta(stateDir: stateDir)
+        let fdaGranted = hasFullDiskAccess()
+        let desktopDriver = detectDesktopDriver()
+        let (runningCount, recentJobs) = loadRecentJobs(stateDir: stateDir)
+        return StatusSnapshot(
+            meta: meta,
+            alive: alive,
+            isAppHosted: hostedRunning,
+            fdaGranted: fdaGranted,
+            desktopDriver: desktopDriver,
+            runningCount: runningCount,
+            recentJobs: recentJobs,
+            lastError: alive ? nil : errSnapshot
+        )
+    }
+
     private func refreshStatusAsync(checkFdaPrompt: Bool) {
         let hostedRunning = hostedDaemon?.isRunning == true
         let errSnapshot = lastStartError
-        statusQueue.async { [weak self] in
-            guard let self else { return }
-            let (meta, alive) = self.loadDaemonMeta()
-            let fdaGranted = self.hasFullDiskAccess()
-            let desktopDriver = self.detectDesktopDriver()
-            let (runningCount, recentJobs) = self.loadRecentJobs()
-            let snapshot = StatusSnapshot(
-                meta: meta,
-                alive: alive,
-                isAppHosted: hostedRunning,
-                fdaGranted: fdaGranted,
-                desktopDriver: desktopDriver,
-                runningCount: runningCount,
-                recentJobs: recentJobs,
-                lastError: alive ? nil : errSnapshot
+        let stateDir = self.stateDir
+
+        Task.detached(priority: .utility) { [weak self] in
+            let snapshot = Self.collectSnapshot(
+                stateDir: stateDir,
+                hostedRunning: hostedRunning,
+                errSnapshot: errSnapshot
             )
-            DispatchQueue.main.async {
+            await MainActor.run {
+                guard let self else { return }
                 self.latestSnapshot = snapshot
                 self.updateStatusButton(snapshot)
                 if checkFdaPrompt && !snapshot.fdaGranted && !self.promptedFdaThisSession {
@@ -495,7 +578,7 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
     }
 
     private func updateStatusButton(_ snapshot: StatusSnapshot) {
-        guard let button = statusItem.button else { return }
+        guard let button = statusItem?.button else { return }
         let symbolName: String
         if !snapshot.alive {
             symbolName = "bolt.slash.circle"
@@ -511,12 +594,14 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
             button.image = img
         }
         button.title = snapshot.runningCount > 0 ? " \(snapshot.runningCount)" : ""
+
+        let updateSuffix = updater.availableUpdateDisplayLabel.map { " · 可更新至 \($0)" } ?? ""
         if let err = snapshot.lastError, !snapshot.alive {
-            button.toolTip = "Gemini Companion · \(err)"
+            button.toolTip = "Gemini Companion · \(err)\(updateSuffix)"
         } else {
             button.toolTip = snapshot.alive
-                ? "Gemini Companion · 运行中\(snapshot.runningCount > 0 ? "（\(snapshot.runningCount) 个活跃任务）" : "")"
-                : "Gemini Companion · 已停止"
+                ? "Gemini Companion · 运行中\(snapshot.runningCount > 0 ? "（\(snapshot.runningCount) 个活跃任务）" : "")\(updateSuffix)"
+                : "Gemini Companion · 已停止\(updateSuffix)"
         }
     }
 
@@ -539,6 +624,16 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
             let errRow = NSMenuItem(title: "⚠ \(err)", action: nil, keyEquivalent: "")
             errRow.isEnabled = false
             menu.addItem(errRow)
+        }
+
+        if let updateLabel = updater.availableUpdateDisplayLabel {
+            let updateBanner = NSMenuItem(
+                title: "⬆ 有可用更新（\(updateLabel)）— 点击更新...",
+                action: #selector(checkForUpdatesAction),
+                keyEquivalent: ""
+            )
+            updateBanner.target = self
+            menu.addItem(updateBanner)
         }
 
         if !snapshot.fdaGranted {
@@ -585,6 +680,18 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
             menu.addItem(stopItem)
         }
 
+        let updateItemTitle = updater.isConfigured
+            ? "检查更新...（\(updater.currentVersionLabel)）"
+            : "检查更新...（当前运行模式未启用应用内更新）"
+        let checkUpdateItem = NSMenuItem(
+            title: updateItemTitle,
+            action: #selector(checkForUpdatesAction),
+            keyEquivalent: ""
+        )
+        checkUpdateItem.target = self
+        checkUpdateItem.isEnabled = updater.isConfigured && updater.canCheckForUpdates
+        menu.addItem(checkUpdateItem)
+
         menu.addItem(NSMenuItem.separator())
 
         let diagParent = NSMenuItem(title: "权限与诊断", action: nil, keyEquivalent: "")
@@ -613,16 +720,44 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
             diagMenu.addItem(loginItem)
         }
 
+        let autoCheckItem = NSMenuItem(
+            title: "自动检查更新（Sparkle）",
+            action: #selector(toggleAutomaticUpdateChecks),
+            keyEquivalent: ""
+        )
+        autoCheckItem.target = self
+        autoCheckItem.state = updater.automaticallyChecksForUpdates ? .on : .off
+        autoCheckItem.isEnabled = updater.isConfigured
+        diagMenu.addItem(autoCheckItem)
+
         switch snapshot.desktopDriver {
         case .cuaDriver:
             let cuaItem = NSMenuItem(title: "桌面操控权限（Cua Driver）", action: #selector(grantCuaPermissions), keyEquivalent: "")
             cuaItem.target = self
             diagMenu.addItem(cuaItem)
-        case .dshFallback, .missing:
+        case .custom, .dshFallback, .missing:
             let accItem = NSMenuItem(title: "打开系统「辅助功能」设置", action: #selector(openAccessibilitySettings), keyEquivalent: "")
             accItem.target = self
             diagMenu.addItem(accItem)
         }
+
+        diagMenu.addItem(NSMenuItem.separator())
+
+        let copyDesktopItem = NSMenuItem(
+            title: "复制 Desktop Control MCP 路径",
+            action: #selector(copyDesktopMcpPath),
+            keyEquivalent: ""
+        )
+        copyDesktopItem.target = self
+        diagMenu.addItem(copyDesktopItem)
+
+        let copyRunnerItem = NSMenuItem(
+            title: "复制 Agent Runner MCP 路径",
+            action: #selector(copyRunnerMcpPath),
+            keyEquivalent: ""
+        )
+        copyRunnerItem.target = self
+        diagMenu.addItem(copyRunnerItem)
 
         diagMenu.addItem(NSMenuItem.separator())
 
@@ -632,15 +767,17 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
             : "未运行"
         let desktopLabel: String
         switch snapshot.desktopDriver {
+        case .custom: desktopLabel = "自定义 MCP"
         case .cuaDriver: desktopLabel = "Cua Driver"
-        case .dshFallback: desktopLabel = "DSH cua-mcp"
+        case .dshFallback: desktopLabel = "DSH (fallback)"
         case .missing: desktopLabel = "未安装"
         }
         let infoLines = [
             "服务状态：\(pidLabel)",
             "允许目录：\(snapshot.meta?.allowed_roots ?? allowedRoots)",
-            "仓库路径：\(repoDir)",
+            "运行目录（\(runtimeLocation.source.rawValue)）：\(runtimeLocation.path)",
             "桌面驱动：\(desktopLabel)",
+            "自动更新：\(updater.isConfigured ? "Sparkle 2 (Appcast)" : "未启用")",
         ]
         for line in infoLines {
             let row = NSMenuItem(title: line, action: nil, keyEquivalent: "")
@@ -673,9 +810,30 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         task.executableURL = URL(fileURLWithPath: "/bin/sh")
         task.arguments = ["-c", command]
         try? task.run()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
             self?.refreshStatusAsync(checkFdaPrompt: false)
         }
+    }
+
+    @objc private func checkForUpdatesAction() {
+        updater.checkForUpdates()
+    }
+
+    @objc private func toggleAutomaticUpdateChecks() {
+        updater.automaticallyChecksForUpdates.toggle()
+    }
+
+    @objc private func copyDesktopMcpPath() {
+        let path = "\(runtimeLocation.path)/bin/desktop-mcp.sh"
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(path, forType: .string)
+    }
+
+    @objc private func copyRunnerMcpPath() {
+        let path = "\(runtimeLocation.path)/bin/agent-runner-mcp.sh"
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(path, forType: .string)
     }
 
     @objc private func refreshStatusAction() {
@@ -740,7 +898,7 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
             ? "已获得完全磁盘访问权限"
             : "建议为 Gemini Companion 授予「完全磁盘访问权限」"
         alert.informativeText = """
-        Gemini Companion 直接托管后台守护进程（opl-agent-daemon），其派生的 Codex / DSH / Claude / Git 会自动继承本 App 的磁盘权限，并受目录白名单（\(allowedRoots)）保护。
+        Gemini Companion 直接托管后台守护进程（opl-agent-daemon），其派生的 Codex / Claude Code / Antigravity / Git 等本机 CLI 会自动继承本 App 的磁盘权限，并受目录白名单（\(allowedRoots)）保护。
 
         由于 macOS 系统限制，完全磁盘访问权限需在系统设置中手动添加一次：
         1. 点击「打开完全磁盘访问设置」（如系统设置停在旧页面，请在左侧点「隐私与安全性」→ 右侧点「完全磁盘访问权限」）；
@@ -787,8 +945,3 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         NSApp.terminate(nil)
     }
 }
-
-let app = NSApplication.shared
-let delegate = OPLGeminiCompanionMenuDelegate()
-app.delegate = delegate
-app.run()

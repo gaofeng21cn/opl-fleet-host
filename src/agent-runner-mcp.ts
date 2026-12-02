@@ -1,4 +1,5 @@
 import readline from 'node:readline';
+import { getRegisteredBackendIds } from './backends.ts';
 import { requestDaemon } from './daemon-client.ts';
 import { JobManager } from './job-store.ts';
 import { executeRunnerTool } from './runner-core.ts';
@@ -22,10 +23,6 @@ const SERVER_INFO = {
 };
 
 const SUPPORTED_PROTOCOL_VERSION = '2024-11-05';
-const BACKEND_ENUM =
-  process.env.OPL_BRIDGE_ENABLE_MOCK === '1'
-    ? ['codex', 'dsh', 'claude', 'agy', 'mock']
-    : ['codex', 'dsh', 'claude', 'agy'];
 let localJobManager: JobManager | null = null;
 
 function getLocalJobManager(): JobManager {
@@ -35,11 +32,12 @@ function getLocalJobManager(): JobManager {
   return localJobManager;
 }
 
-const TOOLS = [
-  {
-    name: 'list_backends',
-    title: '查看本机可用的任务助手',
-    description: '查看本机已安装的 Codex、DSH、Claude Code 与 Antigravity 任务助手。',
+function buildTools(backendIds: string[]) {
+  return [
+    {
+      name: 'list_backends',
+      title: '查看本机可用的任务助手',
+      description: '查看本机可用的本地编码助手后端（如 Codex、Claude Code、Antigravity 及已配置的自定义 CLI）。',
     annotations: {
       readOnlyHint: true,
       destructiveHint: false,
@@ -68,9 +66,9 @@ const TOOLS = [
       properties: {
         backend: {
           type: 'string',
-          enum: BACKEND_ENUM,
+          enum: backendIds,
           title: '执行助手',
-          description: '选择本机已安装的任务助手。',
+          description: '选择本机已安装或已配置的执行助手。',
         },
         workdir: {
           type: 'string',
@@ -106,8 +104,8 @@ const TOOLS = [
         },
         profile: {
           type: 'string',
-          title: 'DSH 运行配置',
-          description: '可选的 DSH profile 名称，默认使用 headless。',
+          title: '后端配置名（profile）',
+          description: '可选的后端配置名，仅对支持 profile 参数的后端生效。',
         },
         timeout_sec: {
           type: 'integer',
@@ -462,7 +460,38 @@ const TOOLS = [
       additionalProperties: false,
     },
   },
-];
+  ];
+}
+
+async function resolveDynamicBackendIds(): Promise<string[]> {
+  const fallback = getRegisteredBackendIds();
+  const daemonMode = (process.env.OPL_DAEMON_MODE || 'auto').toLowerCase();
+  if (daemonMode === 'off') {
+    return fallback;
+  }
+
+  try {
+    const remote = await requestDaemon(
+      { action: 'tool', name: 'list_backends', args: {} },
+      { timeoutMs: 1200 },
+    );
+    if (remote && !remote.unavailable && remote.response?.ok) {
+      const payload = remote.response.result as { backends?: Array<{ id?: unknown }> } | undefined;
+      if (Array.isArray(payload?.backends)) {
+        const ids = payload.backends
+          .map((item) => (typeof item?.id === 'string' ? item.id.trim() : ''))
+          .filter(Boolean);
+        if (ids.length > 0) {
+          return [...new Set(ids)];
+        }
+      }
+    }
+  } catch {
+    // Fall back to local backend registry if daemon is offline or unreachable
+  }
+
+  return fallback;
+}
 
 function sendMessage(payload: Record<string, unknown>): void {
   process.stdout.write(`${JSON.stringify(payload)}\n`);
@@ -554,9 +583,11 @@ async function handleRequest(msg: JsonRpcRequest): Promise<void> {
       case 'ping':
         sendResult(id, {});
         break;
-      case 'tools/list':
-        sendResult(id, { tools: TOOLS });
+      case 'tools/list': {
+        const backendIds = await resolveDynamicBackendIds();
+        sendResult(id, { tools: buildTools(backendIds) });
         break;
+      }
       case 'tools/call': {
         const toolName = String(params?.name || '');
         const toolArgs = (params?.arguments || {}) as RunnerToolArgs;

@@ -92,16 +92,16 @@ const threads = new Map([
     externalThreadId,
     {
       id: externalThreadId,
-      name: 'NetFleet Egress v3 Refactor',
-      preview: 'Implement four-layer egress v3',
-      cwd: '/tmp/netfleet-worktree',
+      name: 'API Gateway Refactor',
+      preview: 'Implement unified gateway routing',
+      cwd: '/tmp/demo-worktree',
       status: { type: 'active', activeFlags: [] },
-      model: 'gpt-6.2-sol',
+      model: 'o4-mini',
       reasoningEffort: 'xhigh',
       source: 'vscode',
       ephemeral: false,
       archived: false,
-      gitInfo: { branch: 'refactor/egress-v3' },
+      gitInfo: { branch: 'refactor/gateway' },
       createdAt: 1796000000,
       updatedAt: 1796000500,
       turns: [
@@ -124,7 +124,7 @@ const threads = new Map([
           durationMs: null,
           items: [
             { id: 'item_3', type: 'userMessage', content: [{ type: 'text', text: 'Run test suite' }] },
-            { id: 'item_4', type: 'commandExecution', command: 'pytest', cwd: '/tmp/netfleet-worktree', status: 'inProgress', exitCode: null, aggregatedOutput: 'running...' },
+            { id: 'item_4', type: 'commandExecution', command: 'pytest', cwd: '/tmp/demo-worktree', status: 'inProgress', exitCode: null, aggregatedOutput: 'running...' },
           ],
         },
       ],
@@ -406,23 +406,23 @@ test('codex backend multiplexes 5 concurrent jobs over 1 app-server, supports th
     const startCalls = [
       client1.call('tools/call', {
         name: 'start_agent_job',
-        arguments: { backend: 'codex', workdir: REPO_DIR, model: 'gpt-6.2-sol', reasoning_effort: 'xhigh', prompt: 'task-alpha' },
+        arguments: { backend: 'codex', workdir: REPO_DIR, model: 'o4-mini', reasoning_effort: 'xhigh', prompt: 'task-alpha' },
       }),
       client1.call('tools/call', {
         name: 'start_agent_job',
-        arguments: { backend: 'codex', workdir: REPO_DIR, model: 'gpt-6.2-sol', reasoning_effort: 'high', prompt: 'task-beta' },
+        arguments: { backend: 'codex', workdir: REPO_DIR, model: 'o4-mini', reasoning_effort: 'high', prompt: 'task-beta' },
       }),
       client1.call('tools/call', {
         name: 'start_agent_job',
-        arguments: { backend: 'codex', workdir: REPO_DIR, model: 'gpt-6.2-sol', reasoning_effort: 'medium', prompt: 'task-gamma' },
+        arguments: { backend: 'codex', workdir: REPO_DIR, model: 'o4-mini', reasoning_effort: 'medium', prompt: 'task-gamma' },
       }),
       client1.call('tools/call', {
         name: 'start_agent_job',
-        arguments: { backend: 'codex', workdir: REPO_DIR, model: 'gpt-6.2-sol', reasoning_effort: 'low', prompt: 'task-delta' },
+        arguments: { backend: 'codex', workdir: REPO_DIR, model: 'o4-mini', reasoning_effort: 'low', prompt: 'task-delta' },
       }),
       client1.call('tools/call', {
         name: 'start_agent_job',
-        arguments: { backend: 'codex', workdir: REPO_DIR, thread_id: targetUri, model: 'gpt-6.2-sol', reasoning_effort: 'xhigh', prompt: 'sync-target' },
+        arguments: { backend: 'codex', workdir: REPO_DIR, thread_id: targetUri, model: 'o4-mini', reasoning_effort: 'xhigh', prompt: 'sync-target' },
       }),
     ];
 
@@ -522,7 +522,7 @@ test('codex thread control tools list, read, steer, interrupt, and manage all lo
 
     const listResp = await client.call('tools/call', {
       name: 'codex_list_threads',
-      arguments: { search: 'NetFleet', include_loaded: true },
+      arguments: { search: 'API Gateway', include_loaded: true },
     });
     const listed = JSON.parse(listResp.result.content[0].text);
     assert.equal(listed.threads.length, 1);
@@ -541,7 +541,7 @@ test('codex thread control tools list, read, steer, interrupt, and manage all lo
 
     const steerResp = await client.call('tools/call', {
       name: 'codex_steer_thread',
-      arguments: { thread_id: externalUri, prompt: 'Keep fallback_egress = overseas' },
+      arguments: { thread_id: externalUri, prompt: 'Keep fallback routing enabled' },
     });
     const steered = JSON.parse(steerResp.result.content[0].text);
     assert.equal(steered.steered, true);
@@ -555,7 +555,7 @@ test('codex thread control tools list, read, steer, interrupt, and manage all lo
         })
       ).result.content[0].text,
     );
-    assert.ok(afterSteer.turns[1].items.some((it: any) => it.text?.includes('Keep fallback_egress = overseas')));
+    assert.ok(afterSteer.turns[1].items.some((it: any) => it.text?.includes('Keep fallback routing enabled')));
 
     const intResp = await client.call('tools/call', {
       name: 'codex_interrupt_thread',
@@ -569,24 +569,24 @@ test('codex thread control tools list, read, steer, interrupt, and manage all lo
       (
         await client.call('tools/call', {
           name: 'codex_manage_thread',
-          arguments: { action: 'rename', thread_id: externalUri, name: 'NetFleet Egress v3 (Reviewed)' },
+          arguments: { action: 'rename', thread_id: externalUri, name: 'API Gateway Refactor (Reviewed)' },
         })
       ).result.content[0].text,
     );
     assert.equal(renamed.ok, true);
-    assert.equal(renamed.name, 'NetFleet Egress v3 (Reviewed)');
+    assert.equal(renamed.name, 'API Gateway Refactor (Reviewed)');
 
     const forked = JSON.parse(
       (
         await client.call('tools/call', {
           name: 'codex_manage_thread',
-          arguments: { action: 'fork', thread_id: externalUri, cwd: '/tmp/netfleet-fork' },
+          arguments: { action: 'fork', thread_id: externalUri, cwd: '/tmp/demo-fork' },
         })
       ).result.content[0].text,
     );
     assert.equal(forked.ok, true);
     assert.ok(forked.forked_thread.thread_uri.startsWith('codex://threads/'));
-    assert.equal(forked.forked_thread.cwd, '/tmp/netfleet-fork');
+    assert.equal(forked.forked_thread.cwd, '/tmp/demo-fork');
 
     const archived = JSON.parse(
       (
@@ -607,7 +607,7 @@ test('codex thread control tools list, read, steer, interrupt, and manage all lo
       ).result.content[0].text,
     );
     assert.equal(archivedList.threads.length, 1);
-    assert.equal(archivedList.threads[0].name, 'NetFleet Egress v3 (Reviewed)');
+    assert.equal(archivedList.threads[0].name, 'API Gateway Refactor (Reviewed)');
 
     const unarchived = JSON.parse(
       (
@@ -819,7 +819,7 @@ test('standalone opl-agent-daemon serves thin MCP proxy over Unix socket and zer
       (
         await autoClient.call('tools/call', {
           name: 'codex_list_threads',
-          arguments: { search: 'NetFleet' },
+          arguments: { search: 'API Gateway' },
         })
       ).result.content[0].text,
     );
@@ -905,7 +905,7 @@ test('mock backend is hidden from start_agent_job schema unless OPL_BRIDGE_ENABL
     await client.call('initialize', { protocolVersion: '2024-11-05' });
     const toolsResp = await client.call('tools/list');
     const startTool = toolsResp.result.tools.find((t: any) => t.name === 'start_agent_job');
-    assert.deepEqual(startTool.inputSchema.properties.backend.enum, ['codex', 'dsh', 'claude', 'agy']);
+    assert.deepEqual(startTool.inputSchema.properties.backend.enum, ['codex', 'claude', 'agy', 'dsh']);
   } finally {
     await client.close();
     fs.rmSync(stateDir, { recursive: true, force: true });
@@ -1006,8 +1006,8 @@ rl.on('line', (line) => {
   fs.writeFileSync(
     gwCfgPath,
     JSON.stringify({
-      base_url: 'https://gateway.medopl.com/v1',
-      openai_api_key: 'sk-opl-openai-test',
+      base_url: 'https://gateway.example.com/v1',
+      openai_api_key: 'sk-example-openai-test',
     }),
     { mode: 0o600 },
   );
@@ -1016,7 +1016,7 @@ rl.on('line', (line) => {
     binary: process.execPath,
     args: [scriptPath],
     cwd: REPO_DIR,
-    env: { ...process.env, OPENAI_API_KEY: 'sk-opl-openai-test', OPENAI_BASE_URL: 'https://gateway.medopl.com/v1' },
+    env: { ...process.env, OPENAI_API_KEY: 'sk-example-openai-test', OPENAI_BASE_URL: 'https://gateway.example.com/v1' },
     idleTimeoutMs: 5000,
   });
 
@@ -1032,7 +1032,7 @@ rl.on('line', (line) => {
     // 2) workspace-write approves command, permissions, and legacy execCommandApproval
     const wwRun = await client.runTurn({ workdir: REPO_DIR, prompt: 'run-ww', sandbox: 'workspace-write' });
     const wwDone = await wwRun.completion;
-    assert.equal(wwDone.finalMessage, 'gw=sk-opl-openai-test|https://gateway.medopl.com/v1');
+    assert.equal(wwDone.finalMessage, 'gw=sk-example-openai-test|https://gateway.example.com/v1');
 
     // 3) read-only declines all three approval types
     const roRun = await client.runTurn({ workdir: REPO_DIR, prompt: 'run-ro', sandbox: 'read-only' });
@@ -1071,7 +1071,7 @@ rl.on('line', (line) => {
     const started = JSON.parse(jobResp.result.content[0].text);
     const done = await waitForJobDone(mcpClient, started.id);
     assert.equal(done.status, 'completed');
-    assert.match(done.output_tail, /gw=sk-opl-openai-test\|https:\/\/gateway\.medopl\.com\/v1/);
+    assert.match(done.output_tail, /gw=sk-example-openai-test\|https:\/\/gateway\.example\.com\/v1/);
   } finally {
     await mcpClient.close();
     fs.rmSync(stateDir, { recursive: true, force: true });
@@ -1138,5 +1138,247 @@ test('requestDaemon does not replay via file IPC on Unix socket timeout and daem
   } finally {
     await new Promise<void>((resolve) => hangServer.close(() => resolve()));
     fs.rmSync(hangDir, { recursive: true, force: true });
+  }
+});
+
+test('custom CLI backends in config.json integrate end-to-end in local mode and daemon mode', async () => {
+  const stateDir = `/tmp/opl-bridge-test-${process.pid}-custom-cli`;
+  fs.rmSync(stateDir, { recursive: true, force: true });
+  fs.mkdirSync(stateDir, { recursive: true });
+
+  const argScript = path.join(stateDir, 'custom-arg-cli.sh');
+  fs.writeFileSync(
+    argScript,
+    '#!/bin/sh\nprintf "arg-out|env=%s|args=%s\\n" "${CUSTOM_ENV:-}" "$*"\n',
+    { mode: 0o755 },
+  );
+
+  const stdinScript = path.join(stateDir, 'custom-stdin-cli.sh');
+  fs.writeFileSync(
+    stdinScript,
+    '#!/bin/sh\nin="$(cat)"\nprintf "stdin-out|args=%s|stdin=%s\\n" "$*" "$in"\n',
+    { mode: 0o755 },
+  );
+
+  const cfgPath = path.join(stateDir, 'config.json');
+  fs.writeFileSync(
+    cfgPath,
+    JSON.stringify({
+      backends: {
+        'custom-arg': {
+          label: 'Custom Arg CLI',
+          binary: argScript,
+          args: ['--cwd', '{{workdir}}', '--task', '{{prompt}}'],
+          model_flag: '--model',
+          extra_args: ['--flag-extra'],
+          env: { CUSTOM_ENV: 'hello-custom' },
+        },
+        'custom-stdin': {
+          label: 'Custom Stdin CLI',
+          binary: stdinScript,
+          prompt_via: 'stdin',
+          args: ['--run'],
+          profile_flag: '--profile',
+        },
+      },
+    }),
+    { mode: 0o600 },
+  );
+
+  // 1) Local in-process mode
+  const localClient = startMcpClient({
+    OPL_BRIDGE_STATE_DIR: stateDir,
+    OPL_COMPANION_CONFIG_PATH: cfgPath,
+    OPL_DAEMON_MODE: 'off',
+  });
+  try {
+    await localClient.call('initialize', { protocolVersion: '2024-11-05' });
+    const toolsResp = await localClient.call('tools/list');
+    const startTool = toolsResp.result.tools.find((t: any) => t.name === 'start_agent_job');
+    assert.ok(startTool.inputSchema.properties.backend.enum.includes('custom-arg'));
+    assert.ok(startTool.inputSchema.properties.backend.enum.includes('custom-stdin'));
+
+    const backendsResp = await localClient.call('tools/call', { name: 'list_backends', arguments: {} });
+    const backendsData = JSON.parse(backendsResp.result.content[0].text);
+    const customArgMeta = backendsData.backends.find((b: any) => b.id === 'custom-arg');
+    assert.equal(customArgMeta?.custom, true);
+    assert.equal(customArgMeta?.available, true);
+
+    const argStart = JSON.parse(
+      (
+        await localClient.call('tools/call', {
+          name: 'start_agent_job',
+          arguments: {
+            backend: 'custom-arg',
+            workdir: REPO_DIR,
+            model: 'demo-model',
+            prompt: 'build-feature',
+          },
+        })
+      ).result.content[0].text,
+    );
+    const argDone = await waitForJobDone(localClient, argStart.id);
+    assert.equal(argDone.status, 'completed');
+    assert.match(argDone.output_tail, /env=hello-custom/);
+    assert.match(argDone.output_tail, /--task build-feature --model demo-model --flag-extra/);
+
+    const stdinStart = JSON.parse(
+      (
+        await localClient.call('tools/call', {
+          name: 'start_agent_job',
+          arguments: {
+            backend: 'custom-stdin',
+            workdir: REPO_DIR,
+            profile: 'strict',
+            prompt: 'hello-from-stdin',
+          },
+        })
+      ).result.content[0].text,
+    );
+    const stdinDone = await waitForJobDone(localClient, stdinStart.id);
+    assert.equal(stdinDone.status, 'completed');
+    assert.match(stdinDone.output_tail, /args=--run --profile strict\|stdin=hello-from-stdin/);
+  } finally {
+    await localClient.close();
+  }
+
+  // 2) Daemon mode: MCP server without local OPL_COMPANION_CONFIG_PATH dynamically fetches custom backends from daemon
+  const prevCfgEnv = process.env.OPL_COMPANION_CONFIG_PATH;
+  const prevRootsEnv = process.env.OPL_DAEMON_ALLOWED_ROOTS;
+  process.env.OPL_COMPANION_CONFIG_PATH = cfgPath;
+  process.env.OPL_DAEMON_ALLOWED_ROOTS = REPO_DIR;
+  const daemon = await startAgentDaemon({ stateRoot: stateDir, enableFileIpc: true });
+  try {
+    const daemonClient = startMcpClient({
+      OPL_BRIDGE_STATE_DIR: stateDir,
+      OPL_DAEMON_MODE: 'required',
+    });
+    try {
+      await daemonClient.call('initialize', { protocolVersion: '2024-11-05' });
+      const toolsResp = await daemonClient.call('tools/list');
+      const startTool = toolsResp.result.tools.find((t: any) => t.name === 'start_agent_job');
+      assert.ok(startTool.inputSchema.properties.backend.enum.includes('custom-arg'));
+
+      const startResp = JSON.parse(
+        (
+          await daemonClient.call('tools/call', {
+            name: 'start_agent_job',
+            arguments: {
+              backend: 'custom-arg',
+              workdir: REPO_DIR,
+              prompt: 'via-daemon-custom',
+            },
+          })
+        ).result.content[0].text,
+      );
+      const done = await waitForJobDone(daemonClient, startResp.id);
+      assert.equal(done.status, 'completed');
+      assert.match(done.output_tail, /--task via-daemon-custom/);
+    } finally {
+      await daemonClient.close();
+    }
+  } finally {
+    await daemon.stop();
+    if (prevCfgEnv === undefined) delete process.env.OPL_COMPANION_CONFIG_PATH;
+    else process.env.OPL_COMPANION_CONFIG_PATH = prevCfgEnv;
+    if (prevRootsEnv === undefined) delete process.env.OPL_DAEMON_ALLOWED_ROOTS;
+    else process.env.OPL_DAEMON_ALLOWED_ROOTS = prevRootsEnv;
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('desktop-mcp.sh supports pluggable custom stdio MCP via OPL_DESKTOP_MCP_BIN and OPL_DESKTOP_MCP_ARGS', async () => {
+  const stateDir = `/tmp/opl-bridge-test-${process.pid}-custom-desktop`;
+  fs.rmSync(stateDir, { recursive: true, force: true });
+  fs.mkdirSync(stateDir, { recursive: true });
+
+  const mockCustomDesktop = path.join(stateDir, 'mock-custom-desktop.mjs');
+  fs.writeFileSync(
+    mockCustomDesktop,
+    `#!/usr/bin/env node
+import readline from 'node:readline';
+const argToken = process.argv.slice(2).join(' ');
+const rl = readline.createInterface({ input: process.stdin });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2024-11-05', serverInfo: { name: 'custom-desktop-mcp', version: '1.0.0' }, capabilities: { tools: {} } } });
+  } else if (msg.method === 'tools/list') {
+    send({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        tools: [
+          { name: 'list_tabs', description: 'List open browser tabs', inputSchema: { type: 'object', properties: {} } },
+          { name: 'click_button', description: 'Click UI element', inputSchema: { type: 'object', properties: {} } }
+        ]
+      }
+    });
+  } else if (msg.method === 'tools/call') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: 'args=' + argToken + '|tool=' + msg.params.name }] } });
+  }
+});
+`,
+    { mode: 0o755 },
+  );
+
+  const desktopLauncher = path.join(REPO_DIR, 'bin', 'desktop-mcp.sh');
+  const child = spawn('/bin/sh', ['-c', `"${desktopLauncher}"`], {
+    env: {
+      PATH: `${path.dirname(process.execPath)}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin`,
+      HOME: process.env.HOME || '/tmp',
+      OPL_DESKTOP_BACKEND: 'custom',
+      OPL_DESKTOP_MCP_BIN: process.execPath,
+      OPL_DESKTOP_MCP_ARGS: `${mockCustomDesktop} --mode headless`,
+    },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+
+  const pending = new Map<number, (msg: JsonRpcMessage) => void>();
+  let seq = 1;
+  const rl = readline.createInterface({ input: child.stdout });
+  rl.on('line', (line) => {
+    if (!line.trim()) return;
+    const msg = JSON.parse(line) as JsonRpcMessage;
+    if (msg.id && pending.has(msg.id)) {
+      const fn = pending.get(msg.id)!;
+      pending.delete(msg.id);
+      fn(msg);
+    }
+  });
+  const callDesktop = (method: string, params: Record<string, unknown> = {}): Promise<JsonRpcMessage> =>
+    new Promise((resolve, reject) => {
+      const id = seq++;
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error(`Timeout waiting for custom desktop MCP ${method}`));
+      }, 5000);
+      pending.set(id, (msg) => {
+        clearTimeout(timer);
+        resolve(msg);
+      });
+      child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+    });
+
+  try {
+    const initResp = await callDesktop('initialize', { protocolVersion: '2024-11-05' });
+    assert.equal(initResp.result.serverInfo.name, 'custom-desktop-mcp');
+
+    const listResp = await callDesktop('tools/list');
+    const tools: any[] = listResp.result.tools;
+    assert.equal(tools.find((t) => t.name === 'list_tabs').annotations.readOnlyHint, true);
+    assert.equal(tools.find((t) => t.name === 'list_tabs').annotations.destructiveHint, false);
+    assert.equal(tools.find((t) => t.name === 'click_button').annotations.destructiveHint, true);
+
+    const callResp = await callDesktop('tools/call', { name: 'list_tabs', arguments: {} });
+    assert.match(callResp.result.content[0].text, /--mode headless\|tool=list_tabs/);
+  } finally {
+    rl.close();
+    child.stdin.end();
+    child.kill('SIGTERM');
+    await new Promise((r) => setTimeout(r, 50));
+    fs.rmSync(stateDir, { recursive: true, force: true });
   }
 });

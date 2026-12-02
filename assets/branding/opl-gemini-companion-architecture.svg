@@ -43,7 +43,7 @@
   <g transform="translate(334, 156)" filter="url(#cardShadow)">
     <rect width="290" height="122" rx="16" fill="#FFFFFF" stroke="#0F294A" stroke-width="3" />
     <rect x="0" y="0" width="290" height="10" rx="5" fill="#14B8A6" />
-    <text x="22" y="48" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="21" font-weight="800" fill="#0F294A">OPL Desktop Control</text>
+    <text x="22" y="48" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="21" font-weight="800" fill="#0F294A">Desktop Control</text>
     <text x="22" y="76" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="14.5" font-weight="600" fill="#0D9488">Local MCP #1 · 桌面与浏览器</text>
     <text x="22" y="102" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="13.5" fill="#475569">desktop-mcp-proxy.ts 补齐安全注解</text>
   </g>
@@ -51,19 +51,19 @@
   <!-- Arrow Top 1 -> Top 2 -->
   <path d="M 624 217 L 700 217" fill="none" stroke="#0F294A" stroke-width="3.2" marker-end="url(#arrowNavy)" />
 
-  <!-- Top Path Card 2: Cua Driver / DSH -->
+  <!-- Top Path Card 2: Cua Driver / Custom Desktop MCP -->
   <g transform="translate(708, 156)" filter="url(#cardShadow)">
     <rect width="448" height="122" rx="16" fill="#F0FDFA" stroke="#0F294A" stroke-width="3" />
-    <text x="24" y="48" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="22" font-weight="800" fill="#0F294A">Cua Driver / DSH 桌面驱动</text>
+    <text x="24" y="48" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="22" font-weight="800" fill="#0F294A">Cua Driver / 自定义桌面 MCP</text>
     <text x="24" y="78" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="15" font-weight="600" fill="#0F766E">后台 macOS App 操控（不抢焦点）· 无插件 CDP 浏览器</text>
-    <text x="24" y="104" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="13.5" fill="#475569">优先直连 cua-driver，未安装时自动回退 dsh --profile cua-mcp</text>
+    <text x="24" y="104" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="13.5" fill="#475569">默认直连 cua-driver，支持接入任意标准 stdio 桌面 MCP</text>
   </g>
 
-  <!-- Bottom Path Card 1: OPL Agent Runner -->
+  <!-- Bottom Path Card 1: Agent Runner -->
   <g transform="translate(334, 324)" filter="url(#cardShadow)">
     <rect width="246" height="128" rx="16" fill="#FFFFFF" stroke="#0F294A" stroke-width="3" />
     <rect x="0" y="0" width="246" height="10" rx="5" fill="#2563EB" />
-    <text x="20" y="48" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="21" font-weight="800" fill="#0F294A">OPL Agent Runner</text>
+    <text x="20" y="48" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="21" font-weight="800" fill="#0F294A">Agent Runner</text>
     <text x="20" y="76" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="14.5" font-weight="600" fill="#2563EB">Local MCP #2 · 多引擎派活</text>
     <text x="20" y="104" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="13.5" fill="#475569">11 个非破坏性工具 · 异步派活</text>
   </g>
@@ -85,14 +85,14 @@
   <!-- Arrow Host Daemon -> Harnesses -->
   <path d="M 914 388 L 950 388" fill="none" stroke="#0F294A" stroke-width="3.2" marker-end="url(#arrowNavy)" />
 
-  <!-- Bottom Path Card 3: Local Harnesses -->
+  <!-- Bottom Path Card 3: Local CLIs -->
   <g transform="translate(958, 314)" filter="url(#cardShadow)">
     <rect width="198" height="148" rx="16" fill="#FFFFFF" stroke="#0F294A" stroke-width="3" />
     <text x="99" y="38" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="18.5" font-weight="800" fill="#0F294A">本地多引擎执行</text>
     <text x="99" y="66" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="700" fill="#0F294A">Codex app-server</text>
-    <text x="99" y="88" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="600" fill="#334155">DSH · Claude · Agy</text>
+    <text x="99" y="88" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="600" fill="#334155">Claude · Agy · 自定义 CLI</text>
     <rect x="16" y="102" width="166" height="32" rx="8" fill="#DBEAFE" stroke="#2563EB" stroke-width="1.8" />
-    <text x="99" y="123" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="13.5" font-weight="700" fill="#1D4ED8">OPL Gateway 凭据路由</text>
+    <text x="99" y="123" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="12.5" font-weight="700" fill="#1D4ED8">原生认证 · 可选网关覆写</text>
   </g>
 
   <!-- Bottom Companion App Bar -->

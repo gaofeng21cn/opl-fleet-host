@@ -55,6 +55,27 @@ launch_mcp() {
   exec "$@"
 }
 
+if [ "$PREFERRED" = "custom" ] || { [ "$PREFERRED" = "auto" ] && [ -n "${OPL_DESKTOP_MCP_BIN:-}" ]; }; then
+  CUSTOM_BIN="${OPL_DESKTOP_MCP_BIN:-}"
+  RESOLVED_CUSTOM=""
+  if [ -n "$CUSTOM_BIN" ]; then
+    RESOLVED_CUSTOM="$(command -v "$CUSTOM_BIN" 2>/dev/null || true)"
+  fi
+  if [ -z "$RESOLVED_CUSTOM" ] || [ ! -x "$RESOLVED_CUSTOM" ]; then
+    echo "[opl-desktop-mcp] Error: OPL_DESKTOP_MCP_BIN is not set or not executable (${CUSTOM_BIN:-empty})." >&2
+    exit 127
+  fi
+  if [ -n "${OPL_DESKTOP_MCP_ARGS:-}" ]; then
+    set -f
+    # shellcheck disable=SC2086
+    set -- $OPL_DESKTOP_MCP_ARGS
+    set +f
+    launch_mcp "$RESOLVED_CUSTOM" "$@"
+  else
+    launch_mcp "$RESOLVED_CUSTOM"
+  fi
+fi
+
 if [ "$PREFERRED" = "cua" ] || [ "$PREFERRED" = "auto" ]; then
   if CUA_BIN="$(find_cua_driver)"; then
     if [ "${OPL_CUA_DIRECT:-0}" = "1" ]; then
@@ -79,5 +100,5 @@ if [ "$PREFERRED" = "dsh" ] || [ "$PREFERRED" = "auto" ]; then
   fi
 fi
 
-echo "[opl-desktop-mcp] Error: Neither cua-driver nor dsh was found. Run 'npm run doctor' for setup steps." >&2
+echo "[opl-desktop-mcp] Error: No desktop MCP driver found. Install cua-driver (recommended) or set OPL_DESKTOP_MCP_BIN to a custom stdio MCP server. Run 'npm run doctor' for setup steps." >&2
 exit 127

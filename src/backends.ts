@@ -1,12 +1,17 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { resolveBackendGatewayOverrides } from './gateway-env.ts';
+import {
+  loadCompanionConfig,
+  resolveBackendGatewayOverrides,
+} from './gateway-env.ts';
+import type { CustomBackendConfig } from './gateway-env.ts';
 
 const REAL_HOME = process.env.OPL_USER_HOME || os.homedir();
+const CUSTOM_BACKEND_ID_RE = /^[a-z0-9][a-z0-9_-]{0,39}$/i;
 
-export type BuiltinBackendId = 'codex' | 'dsh' | 'claude' | 'agy';
-export type BackendId = BuiltinBackendId | 'mock';
+export type BuiltinBackendId = 'codex' | 'claude' | 'agy' | 'dsh';
+export type BackendId = BuiltinBackendId | 'mock' | string;
 
 export interface BackendCommandParams {
   workdir: string;
@@ -31,11 +36,13 @@ export interface ResolvedBackendCommand {
 }
 
 export interface BackendDefinition {
-  id: BuiltinBackendId;
+  id: string;
   label: string;
   envVar: string;
   binaryName: string;
   description: string;
+  custom?: boolean;
+  optional?: boolean;
   buildCommand(input: BuildCommandInput): ResolvedBackendCommand;
 }
 
@@ -46,9 +53,22 @@ export interface BackendStatus {
   available: boolean;
   binary_path: string | null;
   env_override: string;
+  custom?: boolean;
+  optional?: boolean;
+}
+
+function expandHome(targetPath: string): string {
+  if (targetPath === '~') return REAL_HOME;
+  if (targetPath.startsWith('~/')) return path.join(REAL_HOME, targetPath.slice(2));
+  return targetPath;
 }
 
 function candidatePathsFor(name: string, extraCandidates: string[] = []): string[] {
+  const expanded = expandHome(name);
+  if (path.isAbsolute(expanded) || expanded.includes('/')) {
+    return [path.resolve(expanded), ...extraCandidates];
+  }
+
   const homes = new Set([REAL_HOME, os.homedir()].filter(Boolean));
   const candidates: string[] = [];
 
@@ -91,9 +111,12 @@ export function resolveExecutable(
   name: string,
   extraCandidates: string[] = [],
 ): string | null {
-  const fromEnv = process.env[envVar];
-  if (fromEnv && isExecutable(fromEnv)) {
-    return fromEnv;
+  const fromEnv = envVar ? process.env[envVar] : undefined;
+  if (fromEnv) {
+    const expandedEnv = expandHome(fromEnv);
+    if (isExecutable(expandedEnv)) {
+      return expandedEnv;
+    }
   }
 
   for (const candidate of candidatePathsFor(name, extraCandidates)) {
@@ -111,7 +134,7 @@ export const BACKENDS: Record<BuiltinBackendId, BackendDefinition> = {
     envVar: 'CODEX_BIN',
     binaryName: 'codex',
     description:
-      'Persistent Codex thread automation via `codex app-server` (visible in Codex Desktop / OPL App; supports resuming `codex://threads/<id>` and `reasoning_effort`). Set OPL_CODEX_MODE=exec to fall back to `codex exec`.',
+      'Persistent Codex thread automation via `codex app-server` (visible in Codex Desktop; supports resuming `codex://threads/<id>` and `reasoning_effort`). Set OPL_CODEX_MODE=exec to fall back to `codex exec`.',
     buildCommand({ binary, prompt, workdir, sandbox, model, reasoningEffort, extraArgs }) {
       const effectiveSandbox = sandbox || 'workspace-write';
       const args = ['exec', '--cd', workdir, '--sandbox', effectiveSandbox];
@@ -128,29 +151,13 @@ export const BACKENDS: Record<BuiltinBackendId, BackendDefinition> = {
       return { binary, args, cwd: workdir };
     },
   },
-  dsh: {
-    id: 'dsh',
-    label: 'DeepSeek Harness CLI (dsh --profile headless)',
-    envVar: 'DSH_BIN',
-    binaryName: 'dsh',
-    description:
-      'Non-interactive DeepSeek Harness execution via `dsh --profile <profile> -` (defaults to `headless`, override via `profile` or `OPL_DSH_AGENT_PROFILE`).',
-    buildCommand({ binary, prompt, workdir, profile, extraArgs }) {
-      const targetProfile = profile || process.env.OPL_DSH_AGENT_PROFILE || 'headless';
-      const args = ['--profile', targetProfile];
-      if (Array.isArray(extraArgs) && extraArgs.length > 0) {
-        args.push(...extraArgs);
-      }
-      args.push('-');
-      return { binary, args, cwd: workdir, stdin: prompt };
-    },
-  },
   claude: {
     id: 'claude',
     label: 'Claude Code CLI (claude -p)',
     envVar: 'CLAUDE_BIN',
     binaryName: 'claude',
-    description: 'Non-interactive coding & analysis via `claude -p`.',
+    description:
+      'Non-interactive coding & analysis via Claude Code (`claude -p`). Inherits local Claude auth and config by default.',
     buildCommand({ binary, prompt, workdir, model, extraArgs }) {
       const args = ['-p', prompt, '--output-format', 'text'];
       if (model) {
@@ -167,7 +174,7 @@ export const BACKENDS: Record<BuiltinBackendId, BackendDefinition> = {
     label: 'Antigravity CLI (agy)',
     envVar: 'AGY_BIN',
     binaryName: 'agy',
-    description: 'Antigravity CLI engineering runner.',
+    description: 'Non-interactive engineering runner via Antigravity CLI (`agy`).',
     buildCommand({ binary, prompt, workdir, model, extraArgs }) {
       const args = [`--print=${prompt}`, '--output-format', 'text'];
       if (model) {
@@ -179,10 +186,163 @@ export const BACKENDS: Record<BuiltinBackendId, BackendDefinition> = {
       return { binary, args, cwd: workdir };
     },
   },
+  dsh: {
+    id: 'dsh',
+    label: 'DeepSeek Harness CLI (dsh --profile headless)',
+    envVar: 'DSH_BIN',
+    binaryName: 'dsh',
+    optional: true,
+    description:
+      'Optional DeepSeek Harness CLI runner via `dsh --profile <profile> -` (defaults to `headless`, override via `profile` or `OPL_DSH_AGENT_PROFILE`).',
+    buildCommand({ binary, prompt, workdir, profile, extraArgs }) {
+      const targetProfile = profile || process.env.OPL_DSH_AGENT_PROFILE || 'headless';
+      const args = ['--profile', targetProfile];
+      if (Array.isArray(extraArgs) && extraArgs.length > 0) {
+        args.push(...extraArgs);
+      }
+      args.push('-');
+      return { binary, args, cwd: workdir, stdin: prompt };
+    },
+  },
 };
 
+function defaultEnvVarForCustomBackend(id: string): string {
+  return `OPL_BACKEND_${id.toUpperCase().replace(/[^A-Z0-9]/g, '_')}_BIN`;
+}
+
+function buildCustomCommand(
+  cfg: CustomBackendConfig,
+  input: BuildCommandInput,
+): ResolvedBackendCommand {
+  const promptVia = cfg.prompt_via === 'stdin' ? 'stdin' : 'arg';
+  const rawTemplate = Array.isArray(cfg.args)
+    ? cfg.args.filter((item): item is string => typeof item === 'string')
+    : promptVia === 'stdin'
+      ? []
+      : ['{{prompt}}'];
+
+  let usedModelPlaceholder = false;
+  let usedProfilePlaceholder = false;
+  const args: string[] = [];
+
+  for (const token of rawTemplate) {
+    if (token.includes('{{model}}')) {
+      usedModelPlaceholder = true;
+      if (!input.model && token.trim() === '{{model}}') {
+        continue;
+      }
+    }
+    if (token.includes('{{profile}}')) {
+      usedProfilePlaceholder = true;
+      if (!input.profile && token.trim() === '{{profile}}') {
+        continue;
+      }
+    }
+    const expanded = token
+      .replaceAll('{{prompt}}', input.prompt)
+      .replaceAll('{{workdir}}', input.workdir)
+      .replaceAll('{{model}}', input.model || '')
+      .replaceAll('{{profile}}', input.profile || '')
+      .replaceAll('{{sandbox}}', input.sandbox || '');
+    args.push(expanded);
+  }
+
+  if (cfg.model_flag && input.model && !usedModelPlaceholder) {
+    args.push(cfg.model_flag, input.model);
+  }
+  if (cfg.profile_flag && input.profile && !usedProfilePlaceholder) {
+    args.push(cfg.profile_flag, input.profile);
+  }
+  if (Array.isArray(input.extraArgs) && input.extraArgs.length > 0) {
+    args.push(...input.extraArgs);
+  }
+
+  return promptVia === 'stdin'
+    ? { binary: input.binary, args, cwd: input.workdir, stdin: input.prompt }
+    : { binary: input.binary, args, cwd: input.workdir };
+}
+
+function resolveConfiguredRegistry(): Map<string, BackendDefinition> {
+  const registry = new Map<string, BackendDefinition>();
+  for (const def of Object.values(BACKENDS)) {
+    registry.set(def.id, def);
+  }
+
+  const cfgBackends = loadCompanionConfig().backends;
+  if (!cfgBackends || typeof cfgBackends !== 'object') {
+    return registry;
+  }
+
+  for (const [id, rawDef] of Object.entries(cfgBackends)) {
+    if (!CUSTOM_BACKEND_ID_RE.test(id) || id === 'mock') continue;
+    if (!rawDef || typeof rawDef !== 'object') continue;
+
+    const existing = registry.get(id);
+    if (existing) {
+      const overrideBinary =
+        typeof rawDef.binary === 'string' && rawDef.binary.trim()
+          ? rawDef.binary.trim()
+          : existing.binaryName;
+      const overrideLabel =
+        typeof rawDef.label === 'string' && rawDef.label.trim()
+          ? rawDef.label.trim()
+          : existing.label;
+      const overrideDesc =
+        typeof rawDef.description === 'string' && rawDef.description.trim()
+          ? rawDef.description.trim()
+          : existing.description;
+      const overrideEnvVar =
+        typeof rawDef.env_var === 'string' && rawDef.env_var.trim()
+          ? rawDef.env_var.trim()
+          : existing.envVar;
+
+      registry.set(id, {
+        ...existing,
+        label: overrideLabel,
+        description: overrideDesc,
+        binaryName: overrideBinary,
+        envVar: overrideEnvVar,
+      });
+      continue;
+    }
+
+    const binaryName = typeof rawDef.binary === 'string' ? rawDef.binary.trim() : '';
+    if (!binaryName) continue;
+
+    registry.set(id, {
+      id,
+      label:
+        typeof rawDef.label === 'string' && rawDef.label.trim()
+          ? rawDef.label.trim()
+          : `Custom CLI (${id})`,
+      envVar:
+        typeof rawDef.env_var === 'string' && rawDef.env_var.trim()
+          ? rawDef.env_var.trim()
+          : defaultEnvVarForCustomBackend(id),
+      binaryName,
+      description:
+        typeof rawDef.description === 'string' && rawDef.description.trim()
+          ? rawDef.description.trim()
+          : `Custom CLI runner (${binaryName})`,
+      custom: true,
+      buildCommand: (input) => buildCustomCommand(rawDef, input),
+    });
+  }
+
+  return registry;
+}
+
+export function getRegisteredBackendIds(): string[] {
+  const ids = [...resolveConfiguredRegistry().keys()];
+  if (process.env.OPL_BRIDGE_ENABLE_MOCK === '1') {
+    ids.push('mock');
+  }
+  return ids;
+}
+
 export function getBackendStatusList(): BackendStatus[] {
-  const list: BackendStatus[] = Object.values(BACKENDS).map((b) => {
+  const registry = resolveConfiguredRegistry();
+  const list: BackendStatus[] = [...registry.values()].map((b) => {
     const resolved = resolveExecutable(b.envVar, b.binaryName);
     return {
       id: b.id,
@@ -191,6 +351,8 @@ export function getBackendStatusList(): BackendStatus[] {
       available: Boolean(resolved),
       binary_path: resolved,
       env_override: b.envVar,
+      ...(b.custom ? { custom: true } : {}),
+      ...(b.optional ? { optional: true } : {}),
     };
   });
 
@@ -228,10 +390,11 @@ export function resolveBackendCommand(
     };
   }
 
-  const backend = (BACKENDS as Record<string, BackendDefinition | undefined>)[backendId];
+  const registry = resolveConfiguredRegistry();
+  const backend = registry.get(backendId);
   if (!backend) {
     throw new Error(
-      `Unsupported backend "${backendId}". Supported: ${Object.keys(BACKENDS).join(', ')}`,
+      `Unsupported backend "${backendId}". Supported: ${[...registry.keys()].join(', ')}`,
     );
   }
 

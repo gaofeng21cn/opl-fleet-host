@@ -1,0 +1,48 @@
+{
+  "schema_version": "opl.release.v1",
+  "subject_id": "opl-gemini-companion",
+  "kind": "product",
+  "repository": "gaofeng21cn/opl-gemini-companion",
+  "schedule": "manual",
+  "trigger": "tag",
+  "tag_prefix": "v",
+  "delivery_paths": [
+    "Sources",
+    "Resources",
+    "Package.swift",
+    "Package.resolved",
+    "src",
+    "bin",
+    "profiles",
+    "scripts",
+    "package.json",
+    "product-version.json",
+    ".github/workflows/release.yml"
+  ],
+  "version_files": [
+    {
+      "path": "product-version.json",
+      "kind": "json"
+    },
+    {
+      "path": "package.json",
+      "kind": "json"
+    },
+    {
+      "path": "Resources/Info.plist",
+      "kind": "plist_bundle"
+    }
+  ],
+  "lanes": [
+    {
+      "lane": "stable",
+      "workflow": "release.yml",
+      "primary": true,
+      "match": "tag",
+      "channel": {
+        "kind": "github_release",
+        "asset_pattern": "OPL-Gemini-Companion\\.dmg"
+      }
+    }
+  ]
+}

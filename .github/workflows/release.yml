@@ -1,0 +1,213 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: opl-gemini-companion-release
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    outputs:
+      published: ${{ steps.source.outputs.published }}
+      version: ${{ steps.source.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+
+      - name: Verify canonical source, version alignment, and Node tests
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="$(jq -er .version product-version.json)"
+          pkg_version="$(jq -er .version package.json)"
+          test "$version" = "$pkg_version"
+          test "$GITHUB_REF_NAME" = "v$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          test "$(git cat-file -t "$GITHUB_REF_NAME")" = tag
+          git fetch origin main --quiet
+          git merge-base --is-ancestor HEAD origin/main
+          sh -n bin/*.sh
+          npm test
+          if gh release view "$GITHUB_REF_NAME" --json tagName > "$RUNNER_TEMP/existing-release.json" 2> "$RUNNER_TEMP/existing-release-error"; then
+            echo 'published=true' >> "$GITHUB_OUTPUT"
+          else
+            grep -qi 'not found\|404\|release not found' "$RUNNER_TEMP/existing-release-error"
+            echo 'published=false' >> "$GITHUB_OUTPUT"
+          fi
+
+  macos:
+    needs: preflight
+    if: needs.preflight.outputs.published != 'true'
+    uses: gaofeng21cn/opl-release/.github/workflows/reusable-macos-sparkle-release.yml@v1
+    secrets: inherit
+    with:
+      subject_id: opl-gemini-companion
+      lane: stable
+      release_tag: ${{ github.ref_name }}
+      app_name: "Gemini Companion.app"
+      dmg_name: OPL-Gemini-Companion.dmg
+      volume_name: "Gemini Companion"
+      bundle_id: io.github.gaofeng21cn.opl-gemini-companion
+      display_name: "Gemini Companion"
+      expected_team_id: SVVC4TA784
+      signing_identity: "Developer ID Application: FENG GAO (SVVC4TA784)"
+      expected_feed_url: "https://github.com/gaofeng21cn/opl-gemini-companion/releases/latest/download/appcast.xml"
+      verify_binaries: "Contents/MacOS/GeminiCompanion"
+      preflight_command: |
+        version="$(plutil -extract CFBundleShortVersionString raw Resources/Info.plist)"
+        test "$RELEASE_TAG" = "v$version"
+        zsh -n scripts/*.sh
+        sh -n bin/*.sh
+        swift test
+        ./scripts/verify-sparkle-contract.sh
+      build_app_command: './scripts/build-app.sh --configuration release --output "dist/Gemini Companion.app" --identity "$OPL_SIGNING_IDENTITY" --version "${RELEASE_TAG#v}" --universal'
+      runs_on: macos-15
+      emit_receipt: false
+
+  publish:
+    needs:
+      - preflight
+      - macos
+    if: ${{ !cancelled() && needs.preflight.result == 'success' && (needs.macos.result == 'success' || needs.preflight.outputs.published == 'true') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.preflight.outputs.published != 'true'
+        with:
+          name: release-macos
+          path: dist
+
+      - name: Publish and verify public release assets and Ed25519 appcast signature
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          SOURCE_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ '${{ needs.preflight.outputs.published }}' = 'true' ]; then
+            gh release download "$RELEASE_TAG" \
+              --repo "$REPOSITORY" \
+              --pattern 'OPL-Gemini-Companion.dmg*' \
+              --pattern 'appcast.xml' \
+              --dir dist
+          else
+            (cd dist && sha256sum --check OPL-Gemini-Companion.dmg.sha256)
+            printf 'OPL Gemini Companion %s\n\nSigned and notarized universal macOS self-contained App with Sparkle 2 in-app automatic updates alongside Homebrew Cask. Source: %s.\n' \
+              "${RELEASE_TAG#v}" "$SOURCE_SHA" > "$RUNNER_TEMP/release-notes.md"
+            gh release create "$RELEASE_TAG" \
+              --repo "$REPOSITORY" \
+              --verify-tag \
+              --title "OPL Gemini Companion $GITHUB_REF_NAME" \
+              --notes-file "$RUNNER_TEMP/release-notes.md" \
+              dist/OPL-Gemini-Companion.dmg \
+              dist/OPL-Gemini-Companion.dmg.sha256 \
+              dist/appcast.xml
+          fi
+
+          curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors \
+            "https://api.github.com/repos/$REPOSITORY/releases/tags/$RELEASE_TAG" > "$RUNNER_TEMP/public-release.json"
+          jq -e --arg tag "$RELEASE_TAG" '.tag_name == $tag and .draft == false' "$RUNNER_TEMP/public-release.json" >/dev/null
+
+          python3 - "$RUNNER_TEMP/public-release.json" "dist/OPL-Gemini-Companion.dmg" "dist/OPL-Gemini-Companion.dmg.sha256" "dist/appcast.xml" "$REPOSITORY" "$RELEASE_TAG" <<'PY'
+          import base64, hashlib, json, os, subprocess, sys, tempfile
+          import xml.etree.ElementTree as ET
+
+          release_path, dmg_path, sha_path, appcast_path, repo, tag = sys.argv[1:7]
+          release = json.loads(open(release_path, encoding="utf-8").read())
+          expected = {
+              "OPL-Gemini-Companion.dmg": dmg_path,
+              "OPL-Gemini-Companion.dmg.sha256": sha_path,
+              "appcast.xml": appcast_path,
+          }
+          assets = {a["name"]: a for a in release["assets"]}
+          if set(assets) != set(expected):
+              raise SystemExit(f"Unexpected asset set: {sorted(assets)}")
+          for name, path in expected.items():
+              digest = "sha256:" + hashlib.sha256(open(path, "rb").read()).hexdigest()
+              if assets[name].get("digest") != digest:
+                  raise SystemExit(f"Digest mismatch for {name}")
+
+          version = tag.removeprefix("v")
+          sparkle_ns = "http://www.andymatuschak.org/xml-namespaces/sparkle"
+          ns = {"sparkle": sparkle_ns}
+          root = ET.parse(appcast_path).getroot()
+          items = root.findall("./channel/item")
+          if len(items) != 1:
+              raise SystemExit(f"Expected 1 appcast item, got {len(items)}")
+          item = items[0]
+          if item.findtext("sparkle:shortVersionString", namespaces=ns) != version:
+              raise SystemExit("Public appcast shortVersionString mismatch")
+          if not item.findtext("sparkle:version", namespaces=ns):
+              raise SystemExit("Public appcast missing sparkle:version")
+          if item.findtext("sparkle:hardwareRequirements", namespaces=ns):
+              raise SystemExit("Universal appcast must not set hardwareRequirements")
+          enc = item.find("enclosure")
+          if enc is None:
+              raise SystemExit("Missing enclosure in appcast")
+          expected_url = f"https://github.com/{repo}/releases/download/{tag}/OPL-Gemini-Companion.dmg"
+          if enc.attrib.get("url") != expected_url:
+              raise SystemExit(f"Unexpected enclosure url: {enc.attrib.get('url')}")
+          if enc.attrib.get("length") != str(os.path.getsize(dmg_path)):
+              raise SystemExit("appcast enclosure length mismatch")
+          ed_sig = enc.attrib.get(f"{{{sparkle_ns}}}edSignature")
+          if not ed_sig:
+              raise SystemExit("appcast enclosure missing sparkle:edSignature")
+
+          pub_raw = base64.b64decode("ld+WYSRTi+JAP18oQRPbtCXZRB4EwzWF1Qy80W0blFo=", validate=True)
+          sig_raw = base64.b64decode(ed_sig, validate=True)
+          if len(pub_raw) != 32 or len(sig_raw) != 64:
+              raise SystemExit("Invalid Ed25519 key or signature length")
+          spki_der = bytes.fromhex("302a300506032b6570032100") + pub_raw
+          with tempfile.TemporaryDirectory() as tmpdir:
+              pub_file = os.path.join(tmpdir, "pub.der")
+              sig_file = os.path.join(tmpdir, "sig.bin")
+              open(pub_file, "wb").write(spki_der)
+              open(sig_file, "wb").write(sig_raw)
+              res = subprocess.run(
+                  ["openssl", "pkeyutl", "-verify", "-pubin", "-inkey", pub_file, "-keyform", "DER", "-rawin", "-in", dmg_path, "-sigfile", sig_file],
+                  capture_output=True,
+                  text=True,
+              )
+              if res.returncode != 0:
+                  raise SystemExit(f"Ed25519 verification failed: {res.stderr.strip()}")
+          PY
+
+  emit-receipt:
+    needs:
+      - preflight
+      - macos
+      - publish
+    if: ${{ always() && !cancelled() }}
+    permissions:
+      contents: read
+    uses: gaofeng21cn/opl-release/.github/workflows/reusable-emit-receipt.yml@v1
+    with:
+      subject_id: opl-gemini-companion
+      lane: stable
+      stage: ${{ needs.publish.result == 'success' && 'verified' || 'blocked' }}
+      version: ${{ needs.preflight.outputs.version }}
+      tag: ${{ github.ref_name }}
+      commit: ${{ github.sha }}
+      published_version: ${{ needs.publish.result == 'success' && needs.preflight.outputs.version || '' }}
+      published_tag: ${{ needs.publish.result == 'success' && github.ref_name || '' }}
+      blocker_code: ${{ needs.publish.result != 'success' && 'release_publish_failed' || '' }}
+      blocker_message: ${{ needs.publish.result != 'success' && 'OPL Gemini Companion release publish job did not succeed' || '' }}
