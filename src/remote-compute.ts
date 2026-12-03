@@ -274,6 +274,9 @@ export async function executeRemoteComputeTool(name: string, rawArgs: unknown = 
       ...hostSummary(host), ...await probeSsh(host), tailscale_online: tailscaleOnline(host, peers),
     }))) };
   }
+  if (name === 'select_remote_host') {
+    return selectRemoteHost(hosts, args);
+  }
   const id = string(args.host);
   const host = id && HOST_ID.test(id) && !isIP(id) ? hosts.get(id) : undefined;
   if (!host) throw new Error('host 必须是已批准且启用的 host_id。');
@@ -284,10 +287,23 @@ export async function executeRemoteComputeTool(name: string, rawArgs: unknown = 
     const argv = commandArguments(args, blacklist, true);
     const timeout = integer(args.timeout_sec, 30, 1, 600, 'timeout_sec');
     const limit = integer(args.max_output_bytes, 32768, 1, MAX_OUTPUT, 'max_output_bytes');
+    const startedAt = new Date().toISOString();
     const { result, channel } = await runWorker(host, 'exec', { argv, cwd, timeout }, timeout * 1000 + 500, limit);
+    const finishedAt = new Date().toISOString();
+    const timedOut = result.timedOut || result.code === 124;
+    await recordFleetRunHistory(host, {
+      runId: 'rc-exec-' + randomBytes(6).toString('hex'),
+      status: timedOut ? 'timed_out' : result.code === 0 ? 'completed' : 'failed',
+      summary: summarizeCommand(args),
+      cwd,
+      exitCode: result.code,
+      timedOut,
+      startedAt,
+      finishedAt,
+    });
     return {
       host_id: host.id, channel, exit_code: result.code,
-      timed_out: result.timedOut || result.code === 124,
+      timed_out: timedOut,
       stdout: redactRouteText(host, textOutput(result.stdout, result.stdoutTruncated)),
       stderr: result.code === 255 ? transportDiagnostic(host, result.stderr)
         : redactRouteText(host, textOutput(result.stderr, result.stderrTruncated)),
@@ -297,7 +313,19 @@ export async function executeRemoteComputeTool(name: string, rawArgs: unknown = 
   if (name === 'remote_job_start') {
     const argv = commandArguments(args, blacklist, false);
     const id = Date.now() + '-' + randomBytes(8).toString('hex');
-    return workerJson(host, 'start', { id, argv, cwd });
+    const startedAt = new Date().toISOString();
+    const response = await workerJson(host, 'start', { id, argv, cwd });
+    await recordFleetRunHistory(host, {
+      runId: 'rc-job-' + id,
+      status: 'started',
+      summary: summarizeCommand(args),
+      cwd,
+      exitCode: null,
+      timedOut: false,
+      startedAt,
+      finishedAt: startedAt,
+    });
+    return response;
   }
   if (name === 'remote_job_list') {
     return workerJson(host, 'list', { limit: integer(args.limit, 20, 1, 100, 'limit') });
@@ -480,9 +508,200 @@ async function gcloud(host: Host, action: string, timeoutMs: number) {
     '--project', String(project), '--zone', String(zone), ...flags], timeoutMs, 4096, undefined, env);
 }
 
+function fleetExecutable(): string | undefined {
+  const pathDirs = (process.env.PATH || '').split(path.delimiter).filter(Boolean);
+  const candidates = [
+    path.join(home(), '.local/bin/opl-fleet'),
+    ...pathDirs.map((dir) => path.join(dir, 'opl-fleet')),
+    path.join(home(), 'workspace', 'opl-flow', 'scripts', 'opl_fleet.py'),
+  ];
+  for (const candidate of candidates) {
+    try {
+      fs.accessSync(candidate, fs.constants.X_OK);
+      if (fs.statSync(candidate).isFile()) return candidate;
+    } catch {
+      // ignore missing/non-executable candidates
+    }
+  }
+  return undefined;
+}
+
+function summarizeCommand(args: Fields): string {
+  const raw = typeof args.command === 'string'
+    ? args.command
+    : Array.isArray(args.argv)
+      ? args.argv.join(' ')
+      : '';
+  const redacted = raw
+    .replace(/(\s(?:--token|--api-key|--apikey|--password|--pass|--secret|--auth|--bearer|-t|-p)\s+)(\S+)/gi, '$1***')
+    .replace(/(\b[A-Za-z0-9_.-]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|APIKEY|AUTH|BEARER)[A-Za-z0-9_.-]*=)(\S+)/gi, '$1***')
+    .replace(/\b(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,}|AKIA[0-9A-Z]{16})\b/g, '***')
+    .trim();
+  return redacted.length > 160 ? redacted.slice(0, 159) + '…' : redacted;
+}
+
+async function recordFleetRunHistory(host: Host, entry: {
+  runId: string;
+  status: 'completed' | 'failed' | 'started' | 'unknown' | 'timed_out';
+  summary: string;
+  cwd?: string;
+  exitCode: number | null;
+  timedOut: boolean;
+  startedAt: string;
+  finishedAt: string;
+}): Promise<void> {
+  if (host.source === 'companion_config' || process.env.OPL_REMOTE_COMPUTE_RECORD_HISTORY === '0') return;
+  const executable = fleetExecutable();
+  if (!executable) return;
+  const summary = redactRouteText(host, entry.summary) || 'remote-compute';
+  const cliArgs: string[] = [];
+  const { pointer } = fleetPaths();
+  const instancePath = string(readObject(pointer).path);
+  if (instancePath) cliArgs.push('--instance', expandHome(instancePath));
+  cliArgs.push(
+    'run-record',
+    '--run-id', entry.runId,
+    '--executed-on', host.id,
+    '--status', entry.status,
+    '--source', 'remote-compute',
+    '--command-summary', summary,
+    '--started-at', entry.startedAt,
+    '--finished-at', entry.finishedAt,
+  );
+  if (entry.cwd) cliArgs.push('--cwd-label', path.basename(entry.cwd));
+  if (entry.exitCode !== null && Number.isInteger(entry.exitCode)) cliArgs.push('--exit-code', String(entry.exitCode));
+  if (entry.timedOut) cliArgs.push('--timed-out');
+  const env = { ...commandEnv(), PYTHONDONTWRITEBYTECODE: '1' };
+  await run(executable, cliArgs, 4000, 4096, undefined, env).catch(() => null);
+}
+
+function stringList(value: unknown, field: string): string[] {
+  if (value === undefined) return [];
+  const items = strings(value);
+  if (!items) throw new Error(field + ' 必须是字符串数组。');
+  return items.map((item) => item.trim().toLowerCase()).filter(Boolean);
+}
+
+function fallbackScoreHost(host: Host, prefer: string[], selectionStatus: string) {
+  const summary = hostSummary(host);
+  const preferred = new Set(summary.preferred_for.map((item) => item.toLowerCase()));
+  const preferredMatch = Math.min(800, 400 * prefer.filter((tag) => preferred.has(tag)).length);
+  const availabilityTier = selectionStatus === 'cloud' ? 200
+    : summary.availability_policy === 'always_on' ? 280
+    : 180;
+  const networkLocality = summary.network_tier === 'lan' ? 120
+    : summary.network_tier === 'wan' ? 40
+    : 0;
+  const priorityScore = typeof summary.priority === 'number' ? Math.round(summary.priority / 10) : 50;
+  const score = preferredMatch + availabilityTier + networkLocality + priorityScore;
+  return {
+    ...summary,
+    selection_status: selectionStatus,
+    score,
+    score_breakdown: {
+      preferred_match: preferredMatch,
+      availability_tier: availabilityTier,
+      network_locality: networkLocality,
+      node_priority: priorityScore,
+    },
+  };
+}
+
+function cloudMatchesRequirements(host: Host, requires: string[], gpuApi: string, minGpuMem: number, gpuModel?: string): boolean {
+  const summary = hostSummary(host);
+  const labelSet = new Set(summary.labels.map((item) => item.toLowerCase()));
+  if (!requires.every((req) => labelSet.has(req))) return false;
+  if (gpuApi !== 'any' && !labelSet.has(gpuApi) && !labelSet.has('gpu')) return false;
+  if (minGpuMem > 0 && !labelSet.has('gpu') && !labelSet.has('cuda')) return false;
+  if (gpuModel && !labelSet.has(gpuModel.toLowerCase())) return false;
+  return true;
+}
+
+async function selectRemoteHost(hosts: Map<string, Host>, args: Fields) {
+  const requires = stringList(args.requires, 'requires');
+  const prefer = stringList(args.prefer, 'prefer');
+  const minMemoryGb = integer(args.min_memory_gb, 0, 0, 4096, 'min_memory_gb');
+  const gpuApi = optionalString(args.gpu_api, 'gpu_api') ?? 'any';
+  if (!['any', 'cuda', 'metal'].includes(gpuApi)) throw new Error('gpu_api 必须是 any、cuda 或 metal。');
+  const minGpuMem = integer(args.min_gpu_memory_gb, 0, 0, 1024, 'min_gpu_memory_gb');
+  const gpuModel = optionalString(args.gpu_model, 'gpu_model');
+  const includeOnDemand = args.include_on_demand !== false;
+  const includeWakeable = args.include_wakeable !== false;
+  const includeCloud = args.include_cloud !== false;
+
+  let usedFleet = false;
+  const candidates: Array<Record<string, unknown> & { host_id: string; score: number }> = [];
+  const fleetIds = new Set<string>();
+  const executable = fleetExecutable();
+  if (executable) {
+    const cliArgs: string[] = [];
+    const { pointer } = fleetPaths();
+    const instancePath = string(readObject(pointer).path);
+    if (instancePath) cliArgs.push('--instance', expandHome(instancePath));
+    cliArgs.push('select');
+    if (requires.length) cliArgs.push('--requires', requires.join(','));
+    if (prefer.length) cliArgs.push('--prefer', prefer.join(','));
+    if (minMemoryGb > 0) cliArgs.push('--min-memory-gb', String(minMemoryGb));
+    if (gpuApi !== 'any') cliArgs.push('--gpu-api', gpuApi);
+    if (minGpuMem > 0) cliArgs.push('--min-gpu-memory-gb', String(minGpuMem));
+    if (gpuModel) cliArgs.push('--gpu-model', gpuModel);
+    if (includeOnDemand) cliArgs.push('--include-on-demand');
+    if (includeWakeable) cliArgs.push('--include-wakeable');
+    const env = { ...commandEnv(), PYTHONDONTWRITEBYTECODE: '1' };
+    const result = await run(executable, cliArgs, 15_000, 512 * 1024, undefined, env).catch(() => null);
+    if (result && result.code === 0 && !result.stdoutTruncated) {
+      const payload = parseObject(result.stdout.toString());
+      if (Array.isArray(payload.nodes)) {
+        usedFleet = true;
+        for (const item of payload.nodes) {
+          const entry = object(item);
+          const id = string(entry.node_id);
+          const host = id ? hosts.get(id) : undefined;
+          if (!host || host.source === 'companion_config') continue;
+          fleetIds.add(host.id);
+          const summary = hostSummary(host);
+          candidates.push({
+            ...summary,
+            selection_status: string(entry.selection_status) ?? 'online',
+            score: typeof entry.score === 'number' ? entry.score : 0,
+            score_breakdown: object(entry.score_breakdown),
+            network_tier: string(entry.network_tier) ?? summary.network_tier,
+            site: string(entry.site) ?? summary.site,
+          });
+        }
+      }
+    }
+  }
+
+  if (!usedFleet) {
+    for (const host of hosts.values()) {
+      if (host.source === 'companion_config') continue;
+      if (!includeOnDemand && host.metadata.availability_policy === 'on_demand') continue;
+      if (!cloudMatchesRequirements(host, requires, gpuApi, minGpuMem, gpuModel)) continue;
+      const status = host.metadata.availability_policy === 'on_demand' ? 'on_demand_stale' : 'online';
+      candidates.push(fallbackScoreHost(host, prefer, status));
+    }
+  }
+
+  if (includeCloud) {
+    for (const host of hosts.values()) {
+      if (host.source !== 'companion_config' || fleetIds.has(host.id)) continue;
+      if (!cloudMatchesRequirements(host, requires, gpuApi, minGpuMem, gpuModel)) continue;
+      candidates.push(fallbackScoreHost(host, prefer, 'cloud'));
+    }
+  }
+
+  candidates.sort((a, b) => (b.score - a.score) || a.host_id.localeCompare(b.host_id));
+  return {
+    recommended_host_id: candidates[0]?.host_id ?? null,
+    source: usedFleet ? 'opl_fleet' : 'registry_fallback',
+    candidates,
+  };
+}
+
 async function fleetPower(host: Host, action: 'wake' | 'sleep') {
   const source = path.join(home(), 'workspace', 'opl-flow', 'scripts', 'opl_fleet.py');
-  const executable = resolveExecutable('', path.join(home(), '.local/bin/opl-fleet'), [source]) || resolveExecutable('', 'opl-fleet');
+  const executable = fleetExecutable();
   if (!executable) throw new Error('宿主机未安装 opl-fleet 电源控制。');
   const env = { ...commandEnv(), PYTHONDONTWRITEBYTECODE: '1' };
   const { pointer, routes } = fleetPaths();
@@ -594,6 +813,18 @@ export function remoteTools(hostIds: string[]) {
 
   return [
     tool('list_remote_hosts', '发现已批准的远端算力，可选探测 SSH 和 Tailscale。', true, false, { probe: bool }, []),
+    tool('select_remote_host', '基于能力、专长标签、内存/GPU 需求与网络局部性筛选并排序最佳远端算力节点（优先复用 opl-fleet 评分，不可用时回退本地注册表评分）。', true, false,
+      {
+        requires: { type: 'array', items: text },
+        prefer: { type: 'array', items: text },
+        min_memory_gb: numeric(0, 4096, 0),
+        gpu_api: { type: 'string', enum: ['any', 'cuda', 'metal'] },
+        min_gpu_memory_gb: numeric(0, 1024, 0),
+        gpu_model: text,
+        include_on_demand: bool,
+        include_wakeable: bool,
+        include_cloud: bool,
+      }, []),
     tool('remote_host_power', '查询、唤醒或停止登记主机。stop 会停止 GCP 虚拟机或令 Fleet 主机休眠，先获得用户确认。',
       false, false, { action: { type: 'string', enum: ['status', 'wake', 'stop'] }, wait_sec: numeric(0, 600, 60) }, ['host', 'action']),
     tool('remote_exec', '通过 SSH 运行短命令。优先使用 argv，command 由远端 bash -lc 执行。长任务使用 remote_job_start。',

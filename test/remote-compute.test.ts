@@ -328,10 +328,70 @@ test('standalone MCP uses the daemon registry and executes SSH through file IPC'
   const messages = stdout.trim().split('\n').map((line) => JSON.parse(line));
   assert.deepEqual(messages.find((m) => m.id === 1).result.serverInfo, { name: 'opl-remote-compute', version: '0.2.3' });
   const tools = messages.find((m) => m.id === 2).result.tools as Array<{ name: string; inputSchema: { properties: { host?: { enum: string[] } } } }>;
-  assert.equal(tools.length, 9);
+  assert.equal(tools.length, 10);
   assert.deepEqual(tools.find((tool) => tool.name === 'remote_exec')?.inputSchema.properties.host?.enum, [cloudId, fleetId]);
   const result = messages.find((m) => m.id === 3).result;
   assert.equal(result.isError, undefined, JSON.stringify(result));
   assert.equal(JSON.parse(result.content[0].text).stdout, 'file-ipc');
   assert.match(fs.readFileSync(log, 'utf8'), /ssh cloud-route/);
+});
+
+test('select_remote_host ranks via opl-fleet and falls back cleanly while recording sanitized run history', async (t) => {
+  const { bin, log, remote } = fixture(t);
+  mockLan(t, () => true);
+
+  // 1. Default fixture has opl-fleet returning exit 98 -> triggers registry_fallback + fail-open history
+  const fallback = await remoteCall<{
+    recommended_host_id: string | null;
+    source: string;
+    candidates: Array<{ host_id: string; score: number }>;
+  }>('select_remote_host', { prefer: ['gpu'], requires: ['linux'] });
+  assert.equal(fallback.source, 'registry_fallback');
+  assert.equal(fallback.recommended_host_id, fleetId);
+  assert.ok(!JSON.stringify(fallback).includes(address));
+  assert.ok(!JSON.stringify(fallback).includes(mac));
+
+  // Verify fail-open: remote_exec still succeeds even when opl-fleet run-record returns 98
+  const okExec = await remoteCall<{ exit_code: number }>('remote_exec', { host: fleetId, argv: ['true'] });
+  assert.equal(okExec.exit_code, 0);
+
+  // 2. Mock smart opl-fleet binary supporting both select and run-record
+  fs.writeFileSync(path.join(bin, 'opl-fleet'), [
+    '#!/usr/bin/env python3',
+    'import json, os, sys',
+    'args = sys.argv[1:]',
+    'with open(os.environ["OPL_TEST_REMOTE_LOG"], "a") as out:',
+    '    out.write("opl-fleet " + " ".join(args) + "\\n")',
+    'if "select" in args:',
+    '    print(json.dumps({"nodes": [{"node_id": "workstation", "selection_status": "online_drifted", "score": 640, "score_breakdown": {"preferred_match": 400}, "network_tier": "lan", "site": "home"}, {"node_id": "self-node", "selection_status": "online", "score": 999}]}))',
+    'elif "run-record" in args:',
+    '    pass',
+  ].join('\n'), { mode: 0o700 });
+
+  const selected = await remoteCall<{
+    recommended_host_id: string | null;
+    source: string;
+    candidates: Array<{ host_id: string; selection_status: string; score: number }>;
+  }>('select_remote_host', { prefer: ['gpu'], include_cloud: true });
+  assert.equal(selected.source, 'opl_fleet');
+  assert.equal(selected.recommended_host_id, fleetId);
+  assert.equal(selected.candidates.some((entry) => entry.host_id === 'self-node'), false);
+  assert.equal(selected.candidates.find((entry) => entry.host_id === fleetId)?.selection_status, 'online_drifted');
+
+  // Verify run-record is invoked with redacted command summary
+  await remoteCall('remote_exec', {
+    host: fleetId,
+    command: 'echo ok --token secret999 API_KEY=topsecret',
+  });
+  await remoteCall('remote_job_start', {
+    host: fleetId,
+    command: 'pytest -q --api-key anothersecret',
+  });
+  const calls = fs.readFileSync(log, 'utf8');
+  assert.match(calls, /opl-fleet .* run-record .*--executed-on workstation --status completed --source remote-compute/);
+  assert.match(calls, /opl-fleet .* run-record .*--executed-on workstation --status started --source remote-compute/);
+  assert.ok(!calls.includes('secret999'));
+  assert.ok(!calls.includes('topsecret'));
+  assert.ok(!calls.includes('anothersecret'));
+  assert.ok(fs.existsSync(path.join(remote, '.opl-remote-jobs')));
 });
