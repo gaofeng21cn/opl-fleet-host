@@ -1,5 +1,9 @@
 <p align="center">
-  <img src="assets/branding/opl-gemini-companion-logo.png" alt="OPL Gemini Companion 标志" width="132" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/opl-gemini-companion-logo-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/branding/opl-gemini-companion-logo.png" />
+    <img src="assets/branding/opl-gemini-companion-logo.png" alt="OPL Gemini Companion 标志" width="132" />
+  </picture>
 </p>
 
 <p align="center"><strong>中文</strong> | <a href="./README.en.md">English</a></p>
