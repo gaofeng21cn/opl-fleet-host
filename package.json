@@ -1,6 +1,6 @@
 {
   "name": "opl-gemini-companion",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "type": "module",
   "license": "Apache-2.0",
   "description": "Local MCP servers, macOS menu bar companion, and host daemon for Gemini for Mac desktop control and multi-CLI agent execution (Codex, Claude Code, Antigravity, and custom CLIs).",
