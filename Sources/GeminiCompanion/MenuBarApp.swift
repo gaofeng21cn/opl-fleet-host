@@ -774,6 +774,14 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         copyRunnerItem.target = self
         diagMenu.addItem(copyRunnerItem)
 
+        let copyRemoteComputeItem = NSMenuItem(
+            title: "复制 Remote Compute MCP 路径",
+            action: #selector(copyRemoteComputeMcpPath),
+            keyEquivalent: ""
+        )
+        copyRemoteComputeItem.target = self
+        diagMenu.addItem(copyRemoteComputeItem)
+
         diagMenu.addItem(NSMenuItem.separator())
 
         let hostLabel = snapshot.isAppHosted ? "App 托管" : "外部进程"
@@ -847,6 +855,12 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
 
     @objc private func copyRunnerMcpPath() {
         let path = "\(runtimeLocation.path)/bin/agent-runner-mcp.sh"
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(path, forType: .string)
+    }
+
+    @objc private func copyRemoteComputeMcpPath() {
+        let path = "\(runtimeLocation.path)/bin/remote-compute-mcp.sh"
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(path, forType: .string)
     }

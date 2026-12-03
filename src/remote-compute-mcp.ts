@@ -1,0 +1,79 @@
+import readline from 'node:readline';
+import { requestDaemon } from './daemon-client.ts';
+import { executeRemoteComputeTool, remoteToolTimeout, remoteTools } from './remote-compute.ts';
+
+type Fields = Record<string, unknown>;
+const serverInfo = { name: 'opl-remote-compute', version: '0.2.3' };
+
+async function call(name: string, args: Fields, forSchema = false) {
+  const mode = (process.env.OPL_DAEMON_MODE || 'auto').toLowerCase();
+  if (mode !== 'off') {
+    const remote = await requestDaemon({ action: 'remote_tool', name, args }, {
+      timeoutMs: forSchema ? 1200 : remoteToolTimeout(name, args),
+      forceTransport: process.env.OPL_DAEMON_TRANSPORT || 'file_ipc',
+    });
+    if (remote && !remote.unavailable) {
+      if (remote.response.ok) return remote.response.result;
+      throw new Error(remote.response.error || '宿主机执行失败。');
+    }
+    if (remote?.unavailable && remote.mayHaveRun) {
+      throw new Error('宿主机守护进程未返回结果。请先核对已提交操作的状态。');
+    }
+    if (mode === 'required' || remote?.unavailable) {
+      throw new Error('宿主机守护进程不可用。请启动 Gemini Companion 或 opl-agent-daemon，并检查文件 IPC 权限。');
+    }
+  }
+  return executeRemoteComputeTool(name, args);
+}
+
+function send(id: unknown, result: unknown, error?: { code: number; message: string }) {
+  process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, ...(error ? { error } : { result }) }) + '\n');
+}
+
+async function handle(line: string) {
+  let request: { id?: unknown; jsonrpc?: unknown; method?: unknown; params?: Fields };
+  try {
+    request = JSON.parse(line);
+  } catch {
+    send(null, null, { code: -32700, message: 'Parse error' });
+    return;
+  }
+  if (!request || request.jsonrpc !== '2.0' || typeof request.method !== 'string') {
+    send(null, null, { code: -32600, message: 'Invalid Request' });
+    return;
+  }
+  const { id, params } = request;
+  if (id === undefined) return;
+
+  switch (request.method) {
+    case 'initialize':
+      return send(id, {
+        protocolVersion: ['2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25'].includes(String(params?.protocolVersion))
+          ? params?.protocolVersion : '2024-11-05',
+        capabilities: { tools: {} },
+        serverInfo,
+      });
+    case 'ping':
+      return send(id, {});
+    case 'tools/list': {
+      const inventory = await call('list_remote_hosts', {}, true).catch(() => null) as { hosts?: { host_id: string }[] } | null;
+      return send(id, { tools: remoteTools(inventory?.hosts?.map(({ host_id }) => host_id) ?? []) });
+    }
+    case 'tools/call': {
+      try {
+        const result = await call(String(params?.name ?? ''), (params?.arguments || {}) as Fields);
+        return send(id, { content: [{ type: 'text', text: JSON.stringify(result) }] });
+      } catch (err) {
+        const error = err instanceof Error ? err.message : '远端操作失败。';
+        return send(id, { isError: true, content: [{ type: 'text', text: JSON.stringify({ error }) }] });
+      }
+    }
+    default:
+      return send(id, null, { code: -32601, message: 'Method not found' });
+  }
+}
+
+const reader = readline.createInterface({ input: process.stdin, terminal: false, crlfDelay: Infinity });
+reader.on('line', (line) => {
+  if (line.trim()) void handle(line);
+});

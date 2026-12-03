@@ -16,6 +16,7 @@ const RETRYABLE_SOCKET_ERROR_CODES = new Set([
 
 interface SocketTransportError extends Error {
   retryableConnectError?: boolean;
+  mayHaveRun?: boolean;
 }
 
 export interface DaemonRequestOptions {
@@ -34,6 +35,7 @@ export type DaemonRequestResult =
   | {
       unavailable: true;
       error: string;
+      mayHaveRun?: boolean;
     };
 
 export interface DaemonPingResult {
@@ -91,7 +93,7 @@ function sendViaUnixSocket(
     };
 
     const timer = setTimeout(() => {
-      finish(new Error(`Daemon Unix socket request timed out after ${timeoutMs}ms`));
+      finish(Object.assign(new Error(`Daemon Unix socket request timed out after ${timeoutMs}ms`), { mayHaveRun: payloadWritten }));
     }, timeoutMs);
 
     conn.setEncoding('utf8');
@@ -100,6 +102,7 @@ function sendViaUnixSocket(
       const code = sockErr?.code || '';
       sockErr.retryableConnectError =
         !payloadWritten && !connected && RETRYABLE_SOCKET_ERROR_CODES.has(code);
+      sockErr.mayHaveRun = payloadWritten;
       finish(sockErr);
     });
     conn.once('connect', () => {
@@ -116,12 +119,12 @@ function sendViaUnixSocket(
         finish(null, JSON.parse(line) as DaemonRpcResponse);
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
-        finish(new Error(`Invalid JSON from daemon socket: ${message}`));
+        finish(Object.assign(new Error(`Invalid JSON from daemon socket: ${message}`), { mayHaveRun: payloadWritten }));
       }
     });
     conn.once('end', () => {
       if (!settled) {
-        finish(new Error('Daemon closed Unix socket before responding'));
+        finish(Object.assign(new Error('Daemon closed Unix socket before responding'), { mayHaveRun: payloadWritten }));
       }
     });
   });
@@ -179,7 +182,7 @@ function sendViaFileIpc(
         settled = true;
         clearInterval(timer);
         cleanup();
-        reject(new Error(`Daemon file IPC request timed out after ${timeoutMs}ms`));
+        reject(Object.assign(new Error(`Daemon file IPC request timed out after ${timeoutMs}ms`), { mayHaveRun: true }));
       }
     };
 
@@ -198,6 +201,14 @@ export async function requestDaemon(
 ): Promise<DaemonRequestResult | null> {
   const ctx = readDaemonContext(stateRoot);
   if (!ctx) return null;
+  if (payload.action === 'remote_tool') {
+    try {
+      if (Number.isSafeInteger(ctx.meta.pid) && ctx.meta.pid > 0) process.kill(ctx.meta.pid, 0);
+    } catch (err) {
+      // EPERM can mean the process exists outside this client's sandbox.
+      if ((err as NodeJS.ErrnoException).code === 'ESRCH') return null;
+    }
+  }
 
   const fullPayload = {
     id: crypto.randomBytes(6).toString('hex'),
@@ -219,7 +230,7 @@ export async function requestDaemon(
       // Only fall through to file IPC when Unix socket itself was blocked/unreachable before sending.
       // Never replay already-sent requests on timeout/disconnect to prevent duplicate job execution.
       if (!retryable) {
-        return { unavailable: true, error: lastError.message };
+        return { unavailable: true, error: lastError.message, mayHaveRun: (lastError as SocketTransportError).mayHaveRun };
       }
     }
   }
@@ -234,7 +245,7 @@ export async function requestDaemon(
   }
 
   if (lastError) {
-    return { unavailable: true, error: lastError.message };
+    return { unavailable: true, error: lastError.message, mayHaveRun: (lastError as SocketTransportError).mayHaveRun };
   }
   return null;
 }

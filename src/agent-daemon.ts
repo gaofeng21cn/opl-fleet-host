@@ -5,9 +5,10 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { JobManager } from './job-store.ts';
 import { executeRunnerTool } from './runner-core.ts';
+import { executeRemoteComputeTool } from './remote-compute.ts';
 import type { RunnerToolArgs } from './runner-core.ts';
 
-const DAEMON_VERSION = '0.2.0';
+const DAEMON_VERSION = '0.2.3';
 const MAX_RPC_LINE_BYTES = 4 * 1024 * 1024;
 
 export interface DaemonPaths {
@@ -147,9 +148,11 @@ export async function startAgentDaemon({
         },
       };
     }
-    if (req.action === 'tool') {
+    if (req.action === 'tool' || req.action === 'remote_tool') {
       try {
-        const result = await executeRunnerTool(jobManager, String(req.name || ''), req.args || {});
+        const result = req.action === 'remote_tool'
+          ? await executeRemoteComputeTool(String(req.name || ''), req.args || {})
+          : await executeRunnerTool(jobManager, String(req.name || ''), req.args || {});
         return { id: req.id ?? null, ok: true, result };
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);

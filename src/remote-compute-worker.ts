@@ -1,0 +1,302 @@
+// Sent with each SSH call. Only the job state is installed on the target host.
+export const REMOTE_WORKER = String.raw`
+import codecs
+import fcntl
+import json
+import os
+import re
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+
+os.umask(0o077)
+
+class ToolError(Exception):
+    pass
+
+def resolved(value):
+    return os.path.realpath(os.path.expanduser(value))
+
+def within(target, root):
+    return os.path.commonpath((target, root)) == root
+
+def checked_path(value, roots, write=False):
+    expanded = os.path.join(os.getcwd(), os.path.expanduser(value))
+    target = resolved(expanded)
+    if write:
+        home_ssh = resolved('~/.ssh')
+        for candidate in (expanded, target):
+            if (within(candidate, home_ssh)
+                or re.search(r'/(?:\.ssh|sshd_config(?:\.d)?)(?:/|$)', candidate)
+                or os.path.basename(candidate) in ('authorized_keys', 'authorized_keys2')
+                or candidate in ('/etc/passwd', '/etc/shadow', '/etc/master.passwd', '/etc/sudoers')
+                or within(candidate, '/etc/sudoers.d')
+                or within(candidate, '/dev') or within(candidate, '/proc') or within(candidate, '/sys')):
+                raise ToolError('拒绝写入敏感路径。')
+        if os.path.islink(expanded):
+            raise ToolError('写入目标不能是符号链接。')
+    if roots is not None and not any(within(target, resolved(root)) for root in roots):
+        raise ToolError('路径超出了 allowed_remote_roots。')
+    return target
+
+def open_parent(target):
+    parent_dir = os.path.dirname(target) or '/'
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    return os.open(parent_dir, flags)
+
+def existing_file(parent, name):
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise ToolError('只支持普通文件。')
+    return os.fdopen(fd, 'rb')
+
+def file_tool(action, options):
+    target = checked_path(options['path'], options.get('roots'), write=action == 'write')
+    parent = open_parent(target)
+    name = os.path.basename(target)
+    try:
+        if action == 'read':
+            with existing_file(parent, name) as source:
+                data = source.read(options['max'] + 1)
+                if b'\0' in data:
+                    raise ToolError('文件含二进制 NUL 字节，请使用其他方式读取。')
+                sys.stdout.buffer.write(data)
+            return
+        # Serialize atomic append/replace operations from this MCP in the same directory.
+        fcntl.flock(parent, fcntl.LOCK_EX)
+        old = None
+        try:
+            old = existing_file(parent, name)
+        except FileNotFoundError:
+            pass
+        temp = '.opl-write-' + uuid.uuid4().hex
+        try:
+            with os.fdopen(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=parent), 'wb') as dest:
+                mode = options.get('mode')
+                if mode is None and old:
+                    mode = stat.S_IMODE(os.fstat(old.fileno()).st_mode) & 0o777
+                if old and options['append']:
+                    shutil.copyfileobj(old, dest)
+                shutil.copyfileobj(sys.stdin.buffer, dest)
+                os.fchmod(dest.fileno(), 0o600 if mode is None else mode)
+                dest.flush()
+                os.fsync(dest.fileno())
+            os.replace(temp, name, src_dir_fd=parent, dst_dir_fd=parent)
+        finally:
+            if old:
+                old.close()
+            try:
+                os.unlink(temp, dir_fd=parent)
+            except FileNotFoundError:
+                pass
+        print('{}')
+    finally:
+        os.close(parent)
+
+def exit_status(code):
+    return 128 - code if code < 0 else code
+
+def working_directory(options):
+    roots = options.get('roots')
+    return checked_path(options.get('cwd') or (roots[0] if roots else '.'), roots)
+
+def exec_command(options):
+    cwd = working_directory(options)
+    try:
+        proc = subprocess.Popen(options['argv'], cwd=cwd, stdin=subprocess.DEVNULL, start_new_session=True)
+    except FileNotFoundError:
+        print('找不到远端命令或工作目录。', file=sys.stderr)
+        return 127
+    except PermissionError:
+        print('远端命令或工作目录权限不足。', file=sys.stderr)
+        return 126
+    try:
+        return exit_status(proc.wait(timeout=options['timeout']))
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait()
+        print('远端命令已超时。', file=sys.stderr)
+        return 124
+
+JOB_ID = re.compile(r'[0-9]{13}-[0-9a-f]{16}\Z')
+
+def job_root(create=False):
+    root = Path.home() / '.opl-remote-jobs'
+    if create:
+        root.mkdir(mode=0o700, exist_ok=True)
+    if root.is_symlink() or (root.exists() and not root.is_dir()):
+        raise ToolError('远端任务目录不可用。')
+    return root
+
+def atomic_text(path, value):
+    temp = path.with_name('.' + path.name + '-' + uuid.uuid4().hex)
+    temp.write_text(str(value), encoding='utf-8')
+    temp.replace(path)
+
+def number_file(path):
+    try:
+        return int(path.read_text())
+    except FileNotFoundError:
+        return None
+
+def job_state(directory):
+    pid = number_file(directory / 'pid')
+    code = number_file(directory / 'exit_code')
+    if code is not None:
+        return dict(pid=pid, status='completed' if code == 0 else 'failed', exit_code=code)
+    with (directory / 'running').open('rb') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return dict(pid=pid, status='running', exit_code=None)
+        # The worker may have completed between the first read and acquiring the lock.
+        code = number_file(directory / 'exit_code')
+    return dict(pid=pid, status='completed' if code == 0 else 'failed', exit_code=code)
+
+def log_bytes(file, max_bytes, offset, running):
+    try:
+        with file.open('rb') as log:
+            size = os.fstat(log.fileno()).st_size
+            start = max(0, size - max_bytes) if offset is None else min(offset, size)
+            log.seek(start)
+            data = log.read(max_bytes)
+    except FileNotFoundError:
+        return '', 0
+    skipped = 0
+    if start:
+        while skipped < len(data) and data[skipped] & 0xc0 == 0x80:
+            skipped += 1
+    decoder = codecs.getincrementaldecoder('utf-8')('replace')
+    text = decoder.decode(data[skipped:], final=not running and start + len(data) >= size)
+    remainder = len(decoder.getstate()[0])
+    if remainder == len(data) and data and not running:
+        text = data.decode('utf-8', errors='replace')
+        remainder = 0
+    return text, start + len(data) - remainder
+
+def job_worker(directory, options, lock_fd):
+    # The detached Python process owns the session and runs the login shell in its group.
+    # Cancellation is consumed by that owner. A recycled PID cannot receive a signal.
+    with os.fdopen(lock_fd, 'rb'):
+        def ignore_term(_sig, _frame):
+            pass
+        signal.signal(signal.SIGTERM, ignore_term)
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        atomic_text(directory / 'pid', os.getpid())
+        try:
+            with (directory / 'stdout.log').open('wb') as out, (directory / 'stderr.log').open('wb') as err:
+                proc = subprocess.Popen(options['argv'], cwd=options['cwd'], stdin=subprocess.DEVNULL, stdout=out, stderr=err)
+                while proc.poll() is None:
+                    if (directory / 'cancel').exists():
+                        os.killpg(os.getpgrp(), signal.SIGTERM)
+                        time.sleep(1)
+                        code = proc.poll()
+                        atomic_text(directory / 'exit_code', 137 if code is None else exit_status(code))
+                        os.killpg(os.getpgrp(), signal.SIGKILL)
+                    time.sleep(0.1)
+                atomic_text(directory / 'exit_code', exit_status(proc.returncode))
+        except OSError:
+            atomic_text(directory / 'exit_code', 126)
+
+def job_directories(root):
+    return (entry for entry in root.iterdir() if JOB_ID.fullmatch(entry.name) and not entry.is_symlink() and entry.is_dir())
+
+def clean_jobs(root):
+    cutoff = time.time() - 7 * 86400
+    for directory in job_directories(root):
+        try:
+            code_file = directory / 'exit_code'
+            if code_file.is_file() and code_file.stat().st_mtime < cutoff:
+                shutil.rmtree(directory)
+        except OSError:
+            pass
+
+def job_tool(action, options, source):
+    root = job_root(create=action == 'start')
+    if action == 'list':
+        if not root.is_dir():
+            return dict(jobs=[])
+        jobs = []
+        for directory in sorted(job_directories(root), reverse=True):
+            try:
+                if (directory / 'pid').is_file():
+                    jobs.append(dict(job_id=directory.name, **job_state(directory)))
+            except (OSError, ValueError):
+                continue
+            if len(jobs) == options['limit']:
+                break
+        return dict(jobs=jobs)
+    directory = root / options['id']
+    if action == 'start':
+        options['cwd'] = working_directory(options)
+        if not os.path.isdir(options['cwd']):
+            raise ToolError('远端工作目录不存在。')
+        directory.mkdir(mode=0o700)
+        atomic_text(directory / 'meta.json', json.dumps(dict(job_id=directory.name, created_at=time.time())))
+        with (directory / 'running').open('x+b') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            proc = subprocess.Popen(
+                [sys.executable, '-c', source, 'worker', json.dumps(options), str(lock.fileno())],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                start_new_session=True, pass_fds=(lock.fileno(),),
+            )
+        # Wait for the detached worker to publish its PID before returning a usable job ID.
+        deadline = time.monotonic() + 3
+        while not (directory / 'pid').exists():
+            if proc.poll() is not None or time.monotonic() >= deadline:
+                raise ToolError('后台任务未完成初始化。')
+            time.sleep(0.025)
+        try:
+            subprocess.Popen([sys.executable, '-c', source, 'cleanup', '{}'],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+        except OSError:
+            pass
+        return dict(job_id=directory.name, pid=proc.pid)
+    if directory.is_symlink() or not (directory / 'pid').is_file():
+        raise ToolError('找不到该远端任务。')
+    state = job_state(directory)
+    if action == 'kill':
+        if state['status'] == 'running':
+            atomic_text(directory / 'cancel', '')
+            deadline = time.monotonic() + 3
+            while state['status'] == 'running' and time.monotonic() < deadline:
+                time.sleep(0.1)
+                state = job_state(directory)
+        return dict(job_id=directory.name, **state)
+    output, next_offset = log_bytes(directory / 'stdout.log', options['tail'], options.get('offset'), state['status'] == 'running')
+    stderr, _ = log_bytes(directory / 'stderr.log', options['tail'], None, state['status'] == 'running')
+    return dict(job_id=directory.name, **state, output=output, stderr=stderr, next_offset=next_offset)
+
+def main():
+    action, options = sys.argv[1], json.loads(sys.argv[2])
+    if action == 'exec':
+        return exec_command(options)
+    if action in ('read', 'write'):
+        file_tool(action, options)
+    elif action == 'worker':
+        job_worker(job_root() / options['id'], options, int(sys.argv[3]))
+    elif action == 'cleanup':
+        clean_jobs(job_root())
+    else:
+        print(json.dumps(job_tool(action, options, sys.argv[3] if action == 'start' else None), ensure_ascii=True))
+    return 0
+
+try:
+    sys.exit(main())
+except ToolError as error:
+    print(str(error), file=sys.stderr)
+    sys.exit(125)
+except OSError as error:
+    print('远端操作失败（errno=%s）。' % error.errno, file=sys.stderr)
+    sys.exit(125)
+`;

@@ -133,7 +133,7 @@ RENDERER_BIN="$ICON_TMP_DIR/render-icon"
 for ts_file in "$ROOT_DIR"/src/*.ts; do
   ditto "$ts_file" "$COMPANION_DIR/src/${ts_file:t}"
 done
-for bin_name in agent-daemon.sh agent-runner-mcp.sh desktop-mcp.sh lib-node.sh doctor.ts codex-thread-sync.ts; do
+for bin_name in agent-daemon.sh agent-runner-mcp.sh remote-compute-mcp.sh desktop-mcp.sh lib-node.sh doctor.ts codex-thread-sync.ts; do
   ditto "$ROOT_DIR/bin/$bin_name" "$COMPANION_DIR/bin/$bin_name"
 done
 chmod 755 "$COMPANION_DIR/bin"/*.sh

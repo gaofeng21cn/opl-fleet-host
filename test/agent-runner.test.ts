@@ -1101,7 +1101,7 @@ rl.on('line', (line) => {
   }
 });
 
-test('requestDaemon does not replay via file IPC on Unix socket timeout and daemon secures state permissions', async () => {
+test('requestDaemon does not replay via file IPC on Unix socket timeout and daemon secures state permissions', async (t) => {
   const stateDir = `/tmp/opl-bridge-test-${process.pid}-no-replay`;
   fs.rmSync(stateDir, { recursive: true, force: true });
 
@@ -1116,6 +1116,10 @@ test('requestDaemon does not replay via file IPC on Unix socket timeout and daem
     try {
       const job = daemon.jobManager.startJob({ backend: 'mock', workdir: REPO_DIR, prompt: 'perm-check' });
       assert.equal(fs.statSync(path.join(stateDir, 'jobs', `${job.id}.json`)).mode & 0o777, 0o600);
+      for (let i = 0; i < 40; i++) {
+        if (daemon.jobManager.getJobStatus(job.id).status !== 'running') break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
     } finally {
       if (prevMock === undefined) delete process.env.OPL_BRIDGE_ENABLE_MOCK;
       else process.env.OPL_BRIDGE_ENABLE_MOCK = prevMock;
@@ -1149,8 +1153,17 @@ test('requestDaemon does not replay via file IPC on Unix socket timeout and daem
       // intentionally hang without responding
     });
   });
-  await new Promise<void>((resolve) => hangServer.listen(sockPath, resolve));
-  try {
+  await t.test('a dispatched Unix socket request is never replayed via file IPC', async (socketTest) => {
+    try {
+      await new Promise<void>((resolve, reject) => {
+        hangServer.once('error', reject);
+        hangServer.listen(sockPath, resolve);
+      });
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EPERM') throw err;
+      socketTest.skip('This sandbox denies Unix-domain listen (EPERM).');
+      return;
+    }
     const res = await requestDaemon(
       { action: 'tool', name: 'start_agent_job', args: {} },
       { stateRoot: hangDir, timeoutMs: 120, forceTransport: 'auto' },
@@ -1158,10 +1171,10 @@ test('requestDaemon does not replay via file IPC on Unix socket timeout and daem
     assert.ok(res && res.unavailable === true);
     assert.match(res.error, /timed out/i);
     assert.deepEqual(fs.readdirSync(path.join(hangDir, 'ipc', 'req')), []);
-  } finally {
-    await new Promise<void>((resolve) => hangServer.close(() => resolve()));
+  }).finally(async () => {
+    if (hangServer.listening) await new Promise<void>((resolve) => hangServer.close(() => resolve()));
     fs.rmSync(hangDir, { recursive: true, force: true });
-  }
+  });
 });
 
 test('custom CLI backends in config.json integrate end-to-end in local mode and daemon mode', async () => {

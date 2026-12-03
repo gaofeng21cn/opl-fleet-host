@@ -1,0 +1,337 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { EventEmitter, once } from 'node:events';
+import fs from 'node:fs';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import test from 'node:test';
+import type { TestContext } from 'node:test';
+import { executeRemoteComputeTool } from '../src/remote-compute.ts';
+
+const repo = path.resolve(import.meta.dirname, '..');
+const fleetId = 'workstation';
+const cloudId = 'gcp-tw-spot';
+const address = '192.0.2.34';
+const mac = '02:00:00:00:00:ab';
+
+function fixture(t: TestContext) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'opl-remote-'));
+  const remote = path.join(root, 'remote');
+  const work = path.join(remote, 'workspace');
+  const bin = path.join(root, 'bin');
+  const fleet = path.join(root, 'instance', 'fleet');
+  const routes = path.join(root, 'routes.json');
+  const pointer = path.join(root, 'pointer.json');
+  const config = path.join(root, 'config.json');
+  const log = path.join(root, 'calls');
+  for (const dir of [work, bin, fleet]) fs.mkdirSync(dir, { recursive: true });
+  const writeJson = (file: string, value: unknown) => fs.writeFileSync(file, JSON.stringify(value), { mode: 0o600 });
+  writeJson(pointer, { path: path.dirname(fleet), future_pointer: true });
+  writeJson(path.join(fleet, 'nodes.json'), {
+    nodes: {
+      [fleetId]: { approved: true, display_name: 'Fleet Workstation', availability_policy: 'on_demand',
+        labels: ['linux', 'gpu'], scheduling: { site: 'home', network_tier: 'lan', preferred_for: ['gpu'], priority: 800 } },
+      'disabled-mac': { approved: true },
+      'self-node': { approved: true },
+      'local-node': { approved: true, local: true },
+      unapproved: { approved: false },
+    },
+    future_nodes: [],
+  });
+  writeJson(routes, { routes: {
+    [fleetId]: { ssh: 'default-route', lan_host: address, lan_ssh: 'lan-route', tailscale_host: 'workstation-tail',
+      power_control: { kind: 'wol', lan_probe_port: 2222, mac, broadcast: '192.0.2.255', sleep_command: 'fixture' },
+      future_route: { api_key: 'secret-from-route' } },
+    'self-node': { local: true },
+    'route-without-approval': { ssh: 'unknown-route' },
+  } });
+  writeJson(config, {
+    remote_hosts: {
+      [fleetId]: { display_name: 'GPU Workstation', allowed_remote_roots: ['~/workspace'], future_option: 1 },
+      [cloudId]: { display_name: 'Taiwan Spot', ssh: 'cloud-route', tier: 'tier3_cloud_spot',
+        power: { kind: 'gcp_instance', project: 'example-project', zone: 'asia-east1-b', instance: 'example-spot' } },
+      'disabled-mac': { enabled: false },
+      unapproved: { ssh: 'another-route' },
+      [address]: { ssh: 'raw-ip' },
+    },
+    remote_compute: { command_blacklist: ['fixture-blocked'] },
+  });
+  const writeExecutable = (name: string, script: string) =>
+    fs.writeFileSync(path.join(bin, name), '#!/bin/sh\nset -eu\n' + script, { mode: 0o700 });
+  writeExecutable('ssh', [
+    '[ "$1" = "-o" ] && [ "$2" = "BatchMode=yes" ] && [ "$4" = "ConnectTimeout=8" ] || exit 97',
+    'printf "ssh %s\\n" "$8" >> "$OPL_TEST_REMOTE_LOG"',
+    'cd "$OPL_TEST_REMOTE_HOME"',
+    'exec /usr/bin/env HOME="$OPL_TEST_REMOTE_HOME" /bin/sh -c "$9"',
+  ].join('\n'));
+  writeExecutable('tailscale', 'printf \'%s\\n\' \'{"Peer":{"opaque":{"HostName":"workstation-tail","Online":true}}}\'');
+  writeExecutable('gcloud', [
+    'printf "gcloud %s python=%s path=%s\\n" "$*" "${CLOUDSDK_PYTHON:-}" "$PATH" >> "$OPL_TEST_REMOTE_LOG"',
+    'if [ "$3" = describe ]; then printf "RUNNING\\n"; fi',
+  ].join('\n'));
+  writeExecutable('opl-fleet', 'exit 98');
+  const fleetScripts = path.join(root, 'workspace', 'opl-flow', 'scripts');
+  fs.mkdirSync(path.join(fleetScripts, 'fleet'), { recursive: true });
+  fs.writeFileSync(path.join(fleetScripts, 'opl_fleet.py'), '#!/usr/bin/env python3\n', { mode: 0o700 });
+  fs.writeFileSync(path.join(fleetScripts, 'fleet', 'fleet_common.py'), '');
+  fs.writeFileSync(path.join(fleetScripts, 'fleet', 'fleet_runner.py'), [
+    'import os',
+    'def power_wake(node, routes, wait_seconds):',
+    '    assert routes[node]["power_control"]["kind"] == "wol" and wait_seconds == 0',
+    '    with open(os.environ["OPL_TEST_REMOTE_LOG"], "a") as out: out.write("fleet wake " + node + "\\n")',
+    'def power_sleep(node, routes):',
+    '    assert routes[node]["power_control"]["sleep_command"]',
+    '    raise RuntimeError("refusing sleep while active lease exists")',
+  ].join('\n'));
+  const env = {
+    ...process.env,
+    PATH: bin + path.delimiter + process.env.PATH,
+    OPL_USER_HOME: root,
+    OPL_FLOW_INSTANCE_POINTER: pointer,
+    OPL_FLEET_ROUTES_PATH: routes,
+    OPL_COMPANION_CONFIG_PATH: config,
+    OPL_TEST_REMOTE_HOME: remote,
+    OPL_TEST_REMOTE_LOG: log,
+    CLOUDSDK_PYTHON: '/fixture/system-python',
+  };
+  const envNames = ['PATH', 'OPL_USER_HOME', 'OPL_FLOW_INSTANCE_POINTER', 'OPL_FLEET_ROUTES_PATH',
+    'OPL_COMPANION_CONFIG_PATH', 'OPL_TEST_REMOTE_HOME', 'OPL_TEST_REMOTE_LOG', 'CLOUDSDK_PYTHON'] as const;
+  const previous = envNames.map((key) => [key, process.env[key]] as const);
+  for (const key of envNames) process.env[key] = env[key];
+  t.after(() => {
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  return { root, remote, work, bin, log, env };
+}
+
+function mockLan(t: TestContext, isOnline: () => boolean) {
+  t.mock.method(net, 'createConnection', (options: net.NetConnectOpts) => {
+    assert.deepEqual(options, { host: address, port: 2222 });
+    const socket = Object.assign(new EventEmitter(), { destroy() {} });
+    queueMicrotask(() => isOnline() ? socket.emit('connect') : socket.emit('error', new Error('offline')));
+    return socket;
+  });
+}
+
+async function remoteCall<T>(name: string, args: Record<string, unknown> = {}) {
+  return await executeRemoteComputeTool(name, args) as T;
+}
+
+test('loads approved OPL Fleet nodes, merges optional overrides and keeps routes private', async (t) => {
+  fixture(t);
+  const data = await remoteCall<{ hosts: unknown[] }>('list_remote_hosts', { future: 'ignored' });
+  assert.deepEqual(data.hosts, [
+    { host_id: cloudId, source: 'companion_config', display_name: 'Taiwan Spot', tier: 'tier3_cloud_spot',
+      availability_policy: null, labels: [], site: null, network_tier: null, preferred_for: [], priority: null,
+      power_kind: 'gcp_instance', sleep_configured: false },
+    { host_id: fleetId, source: 'merged', display_name: 'GPU Workstation', tier: 'tier2_fleet',
+      availability_policy: 'on_demand', labels: ['linux', 'gpu'], site: 'home', network_tier: 'lan',
+      preferred_for: ['gpu'], priority: 800, power_kind: 'wol', sleep_configured: true },
+  ]);
+  for (const privateValue of [address, mac, '192.0.2.255', 'secret-from-route', 'lan-route', 'workstation-tail']) {
+    assert.ok(!JSON.stringify(data).includes(privateValue));
+  }
+  for (const host of [address, 'missing', 'unapproved', 'self-node', 'disabled-mac', '-oProxyCommand', 'route-without-approval']) {
+    await assert.rejects(remoteCall('remote_exec', { host, argv: ['true'] }), /host_id/);
+  }
+});
+
+test('uses LAN TCP reachability for route selection, then falls back to SSH', async (t) => {
+  const { log } = fixture(t);
+  let lanOnline = true;
+  mockLan(t, () => lanOnline);
+  const listing = await remoteCall<{ hosts: Record<string, unknown>[] }>('list_remote_hosts', { probe: true });
+  const workstation = listing.hosts.find((host) => host.host_id === fleetId);
+  assert.equal(workstation?.online, true);
+  assert.equal(workstation?.channel, 'lan');
+  assert.equal(workstation?.tailscale_online, true);
+  assert.match(fs.readFileSync(log, 'utf8'), /^ssh lan-route$/m);
+  lanOnline = false;
+  const result = await remoteCall<{ channel: string }>('remote_exec', { host: fleetId, argv: ['true'], cwd: '~/workspace' });
+  assert.equal(result.channel, 'tailscale_or_ssh');
+  assert.match(fs.readFileSync(log, 'utf8'), /^ssh default-route$/m);
+});
+
+test('exec preserves argv, returns exit codes, bounds time/output and rejects hazardous commands', async (t) => {
+  const { log } = fixture(t);
+  const literal = "第一行 'quote' `tick` $value\nsecond; false";
+  const run = (args: Record<string, unknown>) => remoteCall<Record<string, unknown>>('remote_exec', { host: cloudId, ...args });
+  const direct = await run({ argv: ['printf', '%s', literal] });
+  assert.equal(direct.stdout, literal);
+  assert.equal(direct.exit_code, 0);
+  const nonzero = await run({ command: "printf '0123456789'; printf 'abcdef' >&2; exit 7", max_output_bytes: 4 });
+  assert.equal(nonzero.exit_code, 7);
+  assert.equal(nonzero.stdout, '0123');
+  assert.equal(nonzero.stderr, 'abcd');
+  assert.equal(nonzero.stdout_truncated, true);
+  assert.equal(nonzero.stderr_truncated, true);
+  const timestamp = Date.now();
+  const timeout = await run({ command: 'sleep 20', timeout_sec: 1 });
+  assert.equal(timeout.timed_out, true);
+  assert.ok(Date.now() - timestamp < 4000);
+  const before = fs.readFileSync(log, 'utf8');
+  for (const command of ['rm -rf /', 'rm /etc', 'sudo mkfs.ext4 /dev/example', 'dd if=/dev/zero of=/dev/example',
+    'echo fixture > ~/.ssh/authorized_keys', 'tee /etc/sshd_config', ':(){ :|:& };:', 'echo fixture-blocked']) {
+    await assert.rejects(run({ command }), /拦截|黑名单/);
+    await assert.rejects(remoteCall('remote_job_start', { host: cloudId, command }), /拦截|黑名单/);
+  }
+  await assert.rejects(run({ argv: ['rm', '-rf', '/tmp/..'] }), /拦截/);
+  assert.equal(fs.readFileSync(log, 'utf8'), before);
+});
+
+test('starts persistent jobs, reads byte offsets, lists jobs and stops the process group', async (t) => {
+  const { remote } = fixture(t);
+  const jobsRoot = path.join(remote, '.opl-remote-jobs');
+  const list = () => remoteCall<{ jobs: { job_id: string }[] }>('remote_job_list', { host: cloudId });
+  assert.deepEqual((await list()).jobs, []);
+  assert.equal(fs.existsSync(jobsRoot), false);
+  const expired = path.join(jobsRoot, '1000000000000-0000000000000001');
+  fs.mkdirSync(expired, { recursive: true });
+  const exitFile = path.join(expired, 'exit_code');
+  fs.writeFileSync(exitFile, '0');
+  const eightDaysAgo = new Date(Date.now() - 8 * 86400_000);
+  fs.utimesSync(exitFile, eightDaysAgo, eightDaysAgo);
+  const job = await remoteCall<{ job_id: string; pid: number }>('remote_job_start', {
+    host: cloudId, command: "printf '前半'; sleep 2; printf '后半'; printf 'stderr' >&2",
+  });
+  assert.ok(job.pid > 1);
+  const args = { host: cloudId, job_id: job.job_id };
+  const jobs = await list();
+  assert.ok(jobs.jobs.some((entry) => entry.job_id === job.job_id));
+  assert.ok(fs.existsSync(path.join(remote, '.opl-remote-jobs', job.job_id, 'meta.json')));
+  type Status = { status: string; output: string; stderr: string; next_offset: number; exit_code: number | null };
+  const first = await remoteCall<Status>('remote_job_status', { ...args, offset: 0, tail_bytes: 6 });
+  assert.equal(first.output, '前半');
+  assert.equal(first.next_offset, 6);
+  let later: Status;
+  const deadline = Date.now() + 5000;
+  do {
+    await delay(70);
+    later = await remoteCall<Status>('remote_job_status', { ...args, offset: first.next_offset });
+  } while (later.status === 'running' && Date.now() < deadline);
+  assert.equal(later.status, 'completed');
+  assert.equal(later.exit_code, 0);
+  assert.equal(later.output, '后半');
+  assert.equal(later.stderr, 'stderr');
+  assert.equal(later.next_offset, 12);
+  assert.equal(fs.existsSync(expired), false);
+
+  const long = await remoteCall<{ job_id: string; pid: number }>('remote_job_start', {
+    host: cloudId, command: 'sleep 25 & wait',
+  });
+  const killed = await remoteCall<Status>('remote_job_kill', { host: cloudId, job_id: long.job_id });
+  assert.equal(killed.status, 'failed');
+  assert.ok(killed.exit_code && killed.exit_code >= 128);
+  await assert.rejects(remoteCall('remote_job_status', { host: cloudId, job_id: '../bad' }), /job_id/);
+});
+
+test('streams exact text, atomically appends and rejects sensitive paths, escapes and NUL files', async (t) => {
+  const { work, remote } = fixture(t);
+  mockLan(t, () => false);
+  const target = "~/workspace/file 'quote' $ variable.txt";
+  const args = { host: fleetId, path: target };
+  const first = "\ufeff首行\r\n'quoted' \"double\" `ticks` $(literal) \\\n末行";
+  const second = '\n尾部';
+  await remoteCall('remote_write_file', { ...args, content: first, mode: '0640' });
+  await remoteCall('remote_write_file', { ...args, content: second, append: true });
+  const read = await remoteCall<{ content: string; bytes_read: number }>('remote_read_file', args);
+  assert.equal(read.content, first + second);
+  assert.equal(read.bytes_read, Buffer.byteLength(first + second));
+  assert.equal(fs.statSync(path.join(work, path.basename(target))).mode & 0o777, 0o640);
+  fs.writeFileSync(path.join(work, 'binary'), Buffer.from([1, 0, 2]));
+  await assert.rejects(remoteCall('remote_read_file', { ...args, path: '~/workspace/binary' }), /NUL/);
+  fs.mkdirSync(path.join(remote, '.ssh'));
+  const keys = path.join(remote, '.ssh', 'authorized_keys');
+  fs.writeFileSync(keys, 'existing');
+  fs.symlinkSync(keys, path.join(work, 'symlink-file'));
+  fs.symlinkSync(remote, path.join(work, 'symlink-dir'));
+  for (const file of ['~/.ssh/authorized_keys', '/etc/sshd_config', '/etc/ssh/sshd_config', '~/workspace/symlink-file',
+    '~/workspace/symlink-dir/.ssh/authorized_keys']) {
+    await assert.rejects(remoteCall('remote_write_file', { ...args, path: file, content: 'changed' }), /敏感路径|符号链接/);
+  }
+  assert.equal(fs.readFileSync(keys, 'utf8'), 'existing');
+  await assert.rejects(remoteCall('remote_read_file', { ...args, path: '~/workspace/../.ssh/authorized_keys' }), /allowed_remote_roots/);
+  const defaultCwd = await remoteCall<{ exit_code: number; stdout: string }>('remote_exec', { host: fleetId, argv: ['pwd'] });
+  assert.equal(defaultCwd.exit_code, 0);
+  assert.equal(defaultCwd.stdout.trim(), fs.realpathSync(work));
+  const exec = await remoteCall<{ exit_code: number; stderr: string }>('remote_exec', { host: fleetId, argv: ['pwd'], cwd: '~' });
+  assert.equal(exec.exit_code, 125);
+  assert.match(exec.stderr, /allowed_remote_roots/);
+});
+
+test('uses non-interactive gcloud with Homebrew Python and delegates Fleet power and lease checks', async (t) => {
+  const { log } = fixture(t);
+  mockLan(t, () => false);
+  const power = (host: string, action: string, wait_sec = 1) => remoteCall<Record<string, unknown>>('remote_host_power', { host, action, wait_sec });
+  const state = await power(cloudId, 'status');
+  assert.equal(state.gcp_status, 'RUNNING');
+  assert.equal(state.online, true);
+  assert.equal((await power(cloudId, 'wake')).online, true);
+  assert.equal((await power(cloudId, 'stop')).triggered, true);
+  assert.equal((await power(fleetId, 'wake', 0)).triggered, true);
+  await assert.rejects(power(fleetId, 'stop'), /活动租约/);
+  const calls = fs.readFileSync(log, 'utf8');
+  assert.match(calls, /compute instances describe example-spot --project example-project --zone asia-east1-b --format=value\(status\)/);
+  assert.match(calls, /instances start .* --quiet --async/);
+  assert.match(calls, /instances stop .* --quiet/);
+  const python = fs.existsSync('/opt/homebrew/bin/python3') ? '/opt/homebrew/bin/python3' : '/fixture/system-python';
+  assert.ok(calls.includes('python=' + python + ' path='));
+  assert.match(calls, /path=.*\/opt\/homebrew\/bin/);
+  assert.match(calls, /^fleet wake workstation$/m);
+});
+
+test('standalone MCP uses the daemon registry and executes SSH through file IPC', async (t) => {
+  const { root, env, log } = fixture(t);
+  const stateDir = path.join(root, 'daemon');
+  const daemon = spawn(process.execPath, [path.join(repo, 'src', 'agent-daemon.ts')], {
+    env: { ...env, OPL_BRIDGE_STATE_DIR: stateDir, OPL_DAEMON_DISABLE_UNIX_SOCKET: '1' },
+    stdio: ['ignore', 'ignore', 'pipe'],
+  });
+  t.after(async () => {
+    if (daemon.exitCode === null && daemon.signalCode === null) {
+      const exited = once(daemon, 'exit');
+      daemon.kill('SIGTERM');
+      await exited;
+    }
+  });
+  const meta = path.join(stateDir, 'daemon.json');
+  const deadline = Date.now() + 5000;
+  while (!fs.existsSync(meta) && Date.now() < deadline) await delay(25);
+  assert.ok(fs.existsSync(meta));
+  assert.equal(JSON.parse(fs.readFileSync(meta, 'utf8')).socket_path, null);
+
+  const launcher = path.join(repo, 'bin', 'remote-compute-mcp.sh');
+  const mcp = spawn('/bin/sh', ['-c', 'exec "$1"', 'mcp', launcher], {
+    env: { ...process.env, OPL_BRIDGE_STATE_DIR: stateDir, OPL_DAEMON_MODE: 'required', OPL_DAEMON_TRANSPORT: 'file_ipc',
+      OPL_FLOW_INSTANCE_POINTER: '/inaccessible-in-mcp', OPL_COMPANION_CONFIG_PATH: '/inaccessible-in-mcp' },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  t.after(() => { if (mcp.exitCode === null) mcp.kill('SIGTERM'); });
+  let stdout = '';
+  let stderr = '';
+  mcp.stdout.setEncoding('utf8').on('data', (data: string) => { stdout += data; });
+  mcp.stderr.setEncoding('utf8').on('data', (data: string) => { stderr += data; });
+  const requests = [
+    { id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05' } },
+    { id: 2, method: 'tools/list' },
+    { id: 3, method: 'tools/call', params: { name: 'remote_exec', arguments: { host: cloudId, argv: ['printf', '%s', 'file-ipc'] } } },
+  ];
+  mcp.stdin.end(requests.map((request) => JSON.stringify({ jsonrpc: '2.0', ...request })).join('\n') + '\n');
+  const [code] = await once(mcp, 'close');
+  assert.equal(code, 0, stderr);
+  const messages = stdout.trim().split('\n').map((line) => JSON.parse(line));
+  assert.deepEqual(messages.find((m) => m.id === 1).result.serverInfo, { name: 'opl-remote-compute', version: '0.2.3' });
+  const tools = messages.find((m) => m.id === 2).result.tools as Array<{ name: string; inputSchema: { properties: { host?: { enum: string[] } } } }>;
+  assert.equal(tools.length, 9);
+  assert.deepEqual(tools.find((tool) => tool.name === 'remote_exec')?.inputSchema.properties.host?.enum, [cloudId, fleetId]);
+  const result = messages.find((m) => m.id === 3).result;
+  assert.equal(result.isError, undefined, JSON.stringify(result));
+  assert.equal(JSON.parse(result.content[0].text).stdout, 'file-ipc');
+  assert.match(fs.readFileSync(log, 'utf8'), /ssh cloud-route/);
+});

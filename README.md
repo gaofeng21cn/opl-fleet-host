@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/branding/opl-gemini-companion-logo.svg" alt="OPL Gemini Companion 标志" width="132" />
+  <img src="assets/branding/opl-gemini-companion-logo.png" alt="OPL Gemini Companion 标志" width="132" />
 </p>
 
 <p align="center"><strong>中文</strong> | <a href="./README.en.md">English</a></p>
@@ -7,21 +7,22 @@
 <h1 align="center">OPL Gemini Companion</h1>
 
 <p align="center"><strong>面向 Gemini for Mac（Task Mode）的零依赖通用本地伴侣套件</strong></p>
-<p align="center">后台桌面与浏览器操控 · macOS 状态栏伴侣 · 原生 TypeScript 守护进程 · Codex / Claude Code / Antigravity / 自定义 CLI 多后端派活</p>
+<p align="center">后台桌面与浏览器操控 · macOS 状态栏伴侣 · 原生 TypeScript 守护进程 · Codex / Claude Code / Antigravity / 自定义 CLI 多后端派活 · 已批准主机的远端算力</p>
 
 <p align="center">
   <img src="assets/branding/opl-gemini-companion-architecture.svg" alt="OPL Gemini Companion 架构示意图" width="100%" />
 </p>
 
-OPL Gemini Companion 为运行在沙盒中的 **Gemini for Mac（Task Mode）** 提供两项开箱即用的本地能力：
+OPL Gemini Companion 为运行在沙盒中的 **Gemini for Mac（Task Mode）** 提供三个独立 Local MCP。
 1. **后台桌面与浏览器操控**：在不抢占前台焦点的情况下查看与操作 macOS 应用和 Chrome 标签页；
 2. **宿主机多引擎任务派活**：通过运行在沙盒外的宿主机守护进程，把编程、测试与排障任务异步派发给本机 **Codex、Claude Code、Antigravity 或任意自定义 CLI**。
+3. **跨机计算**。通过已批准的 OPL Fleet 主机和 GCP Spot VM 执行 SSH 命令、持久后台任务、文件读写与电源操作。
 
 默认**直接继承各 CLI 在本机已有的登录态、钥匙串与配置文件**，无需额外账号或第三方服务即可使用；全套服务端基于严格 **TypeScript** 与 Node.js（`>= 22.18`）原生类型擦除直接执行，**零第三方运行时 npm 依赖**，采用 **Apache License 2.0** 开源。
 
 ## 核心组件
 
-本套件由 **1 个原生状态栏伴侣 App + 1 个宿主机守护进程 + 2 个职责解耦的 Local MCP** 组成：
+本套件由 **1 个原生状态栏伴侣 App + 1 个宿主机守护进程 + 3 个职责解耦的 Local MCP** 组成：
 
 - **`Gemini Companion.app`（macOS 状态栏常驻应用）**：基于 SwiftPM 原生构建的轻量菜单栏应用（`LSUIElement`，无 Dock 图标），内置 **Sparkle 2（Ed25519 签名 `appcast.xml`）应用内自动更新**与**完全自包含的运行时载荷**（`Contents/Resources/companion`）。应用直接托管 `opl-agent-daemon`（让派生子进程继承 macOS TCC 与完全磁盘访问权限），并在统一菜单中监控服务、活跃任务、桌面驱动，提供「检查更新…」与一键复制 MCP 路径。
 - **`opl-agent-daemon`（宿主机守护进程，`src/agent-daemon.ts`）**：运行在 Gemini 沙盒之外，通过 Unix Socket 与零网络文件队列（File-Queue IPC）双通道承接请求（64 位随机令牌鉴权 + `OPL_DAEMON_ALLOWED_ROOTS` 目录白名单），干净绕开沙盒断网与目录隔离限制。
@@ -29,6 +30,8 @@ OPL Gemini Companion 为运行在沙盒中的 **Gemini for Mac（Task Mode）** 
 - **`Agent Runner`（Local MCP #2：`bin/agent-runner-mcp.sh`）**：
   - **`codex`**：默认通过**单进程多路复用 `codex app-server`**（空闲自动休眠回收）执行任务，持久化写入 `~/.codex` 并返回 `codex://threads/<id>`，可在 Codex Desktop 直接查看、续接或人工接管；全套提供 `codex_list_threads`、`codex_read_thread`、`codex_steer_thread`、`codex_interrupt_thread` 与 `codex_manage_thread` 会话控制工具。
   - **`claude` / `agy` / 自定义 CLI**：统一异步派活，秒级返回 `job_id`，支持跨 MCP 重启持久化查询结果与 Git 改动摘要；默认继承本机各 CLI 认证与环境，也可在配置文件中声明式扩展任意自定义 CLI 或可选 API 网关覆写。
+
+- **`Remote Compute`（Local MCP #3，`bin/remote-compute-mcp.sh`）**读取 `opl-fleet` 已批准节点与私有路由。宿主机守护进程选择 LAN 或默认 SSH 路由，运行短命令与持久任务，同时复用 Fleet WOL 和有租约保护的休眠。GCP Spot VM 电源操作使用宿主机 gcloud 认证。
 
 ## 环境准备
 
@@ -49,7 +52,7 @@ OPL Gemini Companion 为运行在沙盒中的 **Gemini for Mac（Task Mode）** 
      brew tap gaofeng21cn/one-person-lab
      brew install --cask opl-gemini-companion
      ```
-  2. 打开 `Gemini Companion.app`，在菜单栏图标 **权限与诊断** 中可直接一键复制两个 MCP 脚本路径。
+  2. 打开 `Gemini Companion.app`，在菜单栏图标 **权限与诊断** 中可直接一键复制三个 MCP 脚本路径。
 - **方式 B：从源码构建并安装**
   ```bash
   npm run doctor
@@ -58,17 +61,17 @@ OPL Gemini Companion 为运行在沙盒中的 **Gemini for Mac（Task Mode）** 
 
 *（如无需菜单栏图标、仅后台托管 LaunchAgent：`OPL_DAEMON_ALLOWED_ROOTS="$HOME" npm run daemon:install`。）*
 
-### 第 2 步：在 Gemini for Mac 添加两个 Local MCP
+### 第 2 步：在 Gemini for Mac 添加三个 Local MCP
 
 打开 **Gemini for Mac → Task Mode（`⌘.`）→ Customize → Connectors → + Add custom app → Local MCP**，分别添加：
 
-| 配置项 | MCP #1（桌面与浏览器操控） | MCP #2（多引擎异步派活） |
-| --- | --- | --- |
-| **Server Name** | `Desktop Control` | `Agent Runner` |
-| **Description** | `Background macOS desktop & CDP browser control (Cua Driver or custom stdio MCP)` | `Host-daemon runner for local coding CLIs (Codex app-server, Claude Code, Antigravity, and custom CLIs)` |
-| **Command** | `/Applications/Gemini Companion.app/Contents/Resources/companion/bin/desktop-mcp.sh` *（开发模式可用 `<仓库路径>/bin/desktop-mcp.sh`）* | `/Applications/Gemini Companion.app/Contents/Resources/companion/bin/agent-runner-mcp.sh` *（开发模式可用 `<仓库路径>/bin/agent-runner-mcp.sh`）* |
-| **Sandbox** | 先用 `Default mode`（若遇 socket `EPERM` 再切 `Custom Access`） | `Custom Access`：放行 `/tmp/opl-gemini-companion`（连接宿主机守护进程即可，无需给 MCP 开高危网络权限） |
-| **审批设置** | 重载后按需开启 **Allow always**（自动放行只读工具，保留点击/输入等写入提示） | 重载并新开对话后开启 **Allow always**（全部 11 个工具均标记 `destructiveHint: false`） |
+| 配置项 | MCP #1（桌面与浏览器操控） | MCP #2（多引擎异步派活） | MCP #3（远端算力） |
+| --- | --- | --- | --- |
+| **Server Name** | `Desktop Control` | `Agent Runner` | `Remote Compute` |
+| **Description** | `Background macOS desktop & CDP browser control (Cua Driver or custom stdio MCP)` | `Host-daemon runner for local coding CLIs (Codex app-server, Claude Code, Antigravity, and custom CLIs)` | `Run SSH commands, persistent jobs, files and power operations on approved Fleet or cloud hosts` |
+| **Command** | `/Applications/Gemini Companion.app/Contents/Resources/companion/bin/desktop-mcp.sh` *（开发模式可用 `<仓库路径>/bin/desktop-mcp.sh`）* | `/Applications/Gemini Companion.app/Contents/Resources/companion/bin/agent-runner-mcp.sh` *（开发模式可用 `<仓库路径>/bin/agent-runner-mcp.sh`）* | `/Applications/Gemini Companion.app/Contents/Resources/companion/bin/remote-compute-mcp.sh` *（开发模式可用 `<仓库路径>/bin/remote-compute-mcp.sh`）* |
+| **Sandbox** | 先用 `Default mode`（若遇 socket `EPERM` 再切 `Custom Access`） | `Custom Access`：放行 `/tmp/opl-gemini-companion`（连接宿主机守护进程即可，无需给 MCP 开高危网络权限） | `Custom Access` 放行 `/tmp/opl-gemini-companion` 文件队列 IPC |
+| **审批设置** | 重载后按需开启 **Allow always**（自动放行只读工具，保留点击/输入等写入提示） | 重载并新开对话后开启 **Allow always**（全部 11 个工具均标记 `destructiveHint: false`） | 根据影响确认文件写入、命令执行与电源操作 |
 
 建议搭配内置协作与安全模板使用：
 
@@ -151,7 +154,39 @@ export OPL_DESKTOP_MCP_ARGS="-y @playwright/mcp@latest"
 
 *（注：当本机未安装 `cua-driver` 且未设置 `OPL_DESKTOP_MCP_BIN` 时，若检测到本机已安装 `dsh`，脚本仍保留自动回退 `dsh --profile cua-mcp` 的兼容性。）*
 
-### 4. 环境变量参考
+### 4. 发现与补充 Remote Compute 主机
+
+宿主机守护进程读取 `~/.config/opl-flow/instance.json` 和绑定 Instance 的 `fleet/nodes.json`，发现已批准的非本机节点，并从 `~/.config/opl-flow/fleet/routes.json` 读取私有 SSH 与电源路由。在宿主机上可用 `OPL_FLOW_INSTANCE_POINTER` 和 `OPL_FLEET_ROUTES_PATH` 覆盖路径。LAN TCP 探测在一秒内成功时优先走 LAN SSH 别名，否则走默认 SSH 路由。
+
+在 `~/.config/opl-gemini-companion/config.json` 中按主机 ID 补充云主机或覆盖 Fleet 节点配置。`enabled: false` 会隐藏并停用节点。配置允许附加未知字段。
+
+```json
+{
+  "remote_hosts": {
+    "gcp-tw-spot": {
+      "display_name": "GCP Taiwan Spot VM",
+      "tier": "tier3_cloud_spot",
+      "ssh": "gcp-tw-spot",
+      "tailscale_host": "gcp-tw-spot",
+      "labels": ["linux", "docker", "cloud-spot", "public-ip"],
+      "preferred_for": ["public-webhook", "clean-root-test", "cloud-burst"],
+      "allowed_remote_roots": ["~/workspace"],
+      "power": {
+        "kind": "gcp_instance",
+        "project": "your-gcp-project",
+        "zone": "asia-east1-b",
+        "instance": "gcp-tw-spot"
+      }
+    }
+  }
+}
+```
+
+在宿主机配置 SSH 别名、信任主机密钥并验证非交互认证。GCP 电源操作继承宿主机 gcloud 登录。远端执行、文件与后台任务使用 Python 3 标准库，shell 命令使用 Bash。Gemini 侧开放文件 IPC 目录即可。需要强制通过宿主机 daemon 的连接可设置 `OPL_DAEMON_MODE=required`。
+
+`allowed_remote_roots` 约束远端文件读写与命令工作目录。进程访问范围由远端 SSH 账号的 OS 权限决定。`remote_compute.command_blacklist` 可追加命令拦截正则。用带 `probe: true` 的 `list_remote_hosts` 分别查看 SSH 与 Tailscale 状态。短命令优先通过 `remote_exec` 传 `argv`。长任务用 `remote_job_start` 派发，再通过 `remote_job_status` 和 `next_offset` 读进度，状态与日志保存在远端 `~/.opl-remote-jobs`。启停前核对费用和影响，重要产物及时保存以应对 Spot 抢占。
+
+### 5. 环境变量参考
 
 | 环境变量 | 默认值 | 作用 |
 | --- | --- | --- |

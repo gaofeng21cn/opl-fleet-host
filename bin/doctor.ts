@@ -6,7 +6,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getBackendStatusList, resolveExecutable } from '../src/backends.ts';
 import { inspectGatewayConfig } from '../src/gateway-env.ts';
-import { pingDaemon } from '../src/daemon-client.ts';
+import { pingDaemon, requestDaemon } from '../src/daemon-client.ts';
+import { remoteHostCounts } from '../src/remote-compute.ts';
 
 interface SafeCommandResult {
   ok: boolean;
@@ -148,10 +149,13 @@ if (dshBin) {
 const daemonStatus = await pingDaemon();
 const companionAppPath = '/Applications/Gemini Companion.app';
 const companionInstalled = fs.existsSync(companionAppPath);
-const companionRunning = runSafe('/usr/bin/pgrep', ['-x', 'GeminiCompanion']).ok;
+const companionExecutable = path.join(companionAppPath, 'Contents', 'MacOS', 'GeminiCompanion');
+const companionRunning = companionInstalled &&
+  runSafe('/bin/ps', ['-axww', '-o', 'comm=']).stdout.split('\n').includes(companionExecutable);
 const companionPlist = path.join(companionAppPath, 'Contents', 'Info.plist');
 const bundledCompanionDir = path.join(companionAppPath, 'Contents', 'Resources', 'companion');
 const bundledDesktopScript = path.join(bundledCompanionDir, 'bin', 'desktop-mcp.sh');
+const bundledRemoteScript = path.join(bundledCompanionDir, 'bin', 'remote-compute-mcp.sh');
 const bundledRunnerScript = path.join(bundledCompanionDir, 'bin', 'agent-runner-mcp.sh');
 const hasBundledRuntime =
   fs.existsSync(path.join(bundledCompanionDir, 'src', 'agent-daemon.ts')) &&
@@ -234,8 +238,9 @@ if (gw.custom_backends.length > 0) {
 console.log('\n4) MCP 非交互启动检查');
 const runnerScript = path.join(REPO_DIR, 'bin', 'agent-runner-mcp.sh');
 const desktopScript = path.join(REPO_DIR, 'bin', 'desktop-mcp.sh');
+const remoteScript = path.join(REPO_DIR, 'bin', 'remote-compute-mcp.sh');
 
-for (const s of [runnerScript, desktopScript]) {
+for (const s of [runnerScript, desktopScript, remoteScript]) {
   try {
     fs.accessSync(s, fs.constants.X_OK);
   } catch {
@@ -261,6 +266,29 @@ if (desktopHandshake.ok) {
   console.log(`   - desktop-mcp.sh      : FAIL (${desktopHandshake.error})`);
 }
 
+const remoteHandshake = testNonInteractiveMcpHandshake(remoteScript);
+if (remoteHandshake.ok && remoteHandshake.serverName === 'opl-remote-compute') {
+  console.log(`   - remote-compute-mcp.sh : PASS (server=${remoteHandshake.serverName}@${remoteHandshake.serverVersion}, tools=${remoteHandshake.toolCount})`);
+} else {
+  console.log(`   - remote-compute-mcp.sh : FAIL (${remoteHandshake.error || '握手返回不完整'})`);
+  process.exitCode = 1;
+}
+if (daemonStatus.running) {
+  const remoteRpc = await requestDaemon({ action: 'remote_tool', name: 'list_remote_hosts', args: {} }, {
+    forceTransport: 'file_ipc',
+    timeoutMs: 2000,
+  });
+  console.log(remoteRpc && !remoteRpc.unavailable && remoteRpc.response.ok
+    ? '   - Remote Compute 文件 IPC : PASS'
+    : '   - Remote Compute 文件 IPC : WARN（当前 daemon 未响应此工具，请核对运行版本与 IPC 权限）');
+}
+const remoteCounts = remoteHostCounts();
+console.log(`   - 已启用远程节点       : opl-fleet ${remoteCounts.fleet}，config.json ${remoteCounts.config}，其中合并 ${remoteCounts.merged}`);
+
+const recommendedRemoteScript = hasBundledRuntime && fs.existsSync(bundledRemoteScript)
+  ? bundledRemoteScript
+  : remoteScript;
+
 const recommendedDesktopScript = hasBundledRuntime && fs.existsSync(bundledDesktopScript)
   ? bundledDesktopScript
   : desktopScript;
@@ -281,6 +309,12 @@ console.log('   - Description : Host-daemon runner for local coding CLIs (Codex 
 console.log(`   - Command     : ${recommendedRunnerScript}`);
 console.log('   - Sandbox     : Custom Access 放行 /tmp/opl-gemini-companion（走宿主机守护进程即可，目录由 OPL_DAEMON_ALLOWED_ROOTS 守卫）');
 console.log('   - Approval    : 重载并新开对话后开启 Allow always\n');
+
+console.log('   [MCP #3] 跨机算力与云主机调度 (Remote Compute)');
+console.log('   - Server Name : Remote Compute');
+console.log('   - Description : SSH compute, background jobs, and power operations on approved Fleet or cloud hosts');
+console.log(`   - Command     : ${recommendedRemoteScript}`);
+console.log('   - Sandbox     : Custom Access 放行 /tmp/opl-gemini-companion，经文件 IPC 连接宿主机守护进程\n');
 
 if (!cuaBin && !customDesktopBin) {
   console.log('Tip: Install Cua Driver (recommended for desktop & CDP browser control) or set OPL_DESKTOP_MCP_BIN:');

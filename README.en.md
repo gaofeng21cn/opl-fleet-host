@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/branding/opl-gemini-companion-logo.svg" alt="OPL Gemini Companion logo" width="132" />
+  <img src="assets/branding/opl-gemini-companion-logo.png" alt="OPL Gemini Companion logo" width="132" />
 </p>
 
 <p align="center"><a href="./README.md">中文</a> | <strong>English</strong></p>
@@ -7,21 +7,22 @@
 <h1 align="center">OPL Gemini Companion</h1>
 
 <p align="center"><strong>Zero-dependency universal local macOS companion suite for Gemini for Mac (Task Mode)</strong></p>
-<p align="center">Background desktop &amp; browser control · Native macOS menu bar · Native TypeScript host daemon · Multi-CLI dispatch (Codex, Claude Code, Antigravity &amp; custom CLIs)</p>
+<p align="center">Background desktop &amp; browser control · Native macOS menu bar · Native TypeScript host daemon · Multi-CLI dispatch (Codex, Claude Code, Antigravity &amp; custom CLIs) · Remote compute on approved hosts</p>
 
 <p align="center">
   <img src="assets/branding/opl-gemini-companion-architecture.en.svg" alt="OPL Gemini Companion architecture diagram" width="100%" />
 </p>
 
-OPL Gemini Companion extends sandboxed **Gemini for Mac (Task Mode)** with two vendor-neutral local capabilities:
+OPL Gemini Companion extends sandboxed **Gemini for Mac (Task Mode)** with three Local MCP servers.
 1. **Background desktop & browser control**: Inspect and automate macOS apps and Chrome tabs without stealing foreground focus.
 2. **Host-daemon multi-CLI dispatch**: Run engineering, testing, and debugging tasks asynchronously outside the Gemini sandbox via **Codex, Claude Code, Antigravity, or any custom CLI**.
+3. **Remote compute** on approved OPL Fleet hosts and GCP Spot VMs, with SSH commands, persistent jobs, file I/O, and power controls.
 
 Every built-in CLI **inherits your local authentication, Keychain, and configuration out of the box** — no third-party gateway or companion account required. All server code is written in strict **TypeScript**, executed natively on Node.js (`>= 22.18`) with **zero runtime npm dependencies**, and licensed under **Apache License 2.0**.
 
 ## Core Components
 
-The suite consists of **1 native macOS menu bar app + 1 host daemon + 2 decoupled Local MCP servers**:
+The suite consists of **1 native macOS menu bar app + 1 host daemon + 3 decoupled Local MCP servers**:
 
 - **`Gemini Companion.app` (macOS Menu Bar App)**: Native SwiftPM app (`LSUIElement`, no Dock icon) with **Sparkle 2 Ed25519-signed in-app automatic updates** and an **embedded self-contained runtime** (`Contents/Resources/companion`). Hosts `opl-agent-daemon` (inheriting macOS TCC / Full Disk Access), unifies daemon, job, and desktop driver status, and exposes native "Check for Updates…" and one-click MCP path copy actions.
 - **`opl-agent-daemon` (Host Daemon, `src/agent-daemon.ts`)**: Runs outside Gemini's sandbox via dual Unix Socket + zero-network File-Queue IPC (64-char random token auth + `OPL_DAEMON_ALLOWED_ROOTS` directory allowlist), bypassing sandbox network blocks and directory restrictions cleanly.
@@ -29,6 +30,8 @@ The suite consists of **1 native macOS menu bar app + 1 host daemon + 2 decouple
 - **`Agent Runner` (Local MCP #2 — `bin/agent-runner-mcp.sh`)**:
   - **`codex`**: Multiplexes a single shared **`codex app-server`** (with idle auto-reap), writing persistent `codex://threads/<id>` threads visible directly in Codex Desktop. Exposes `codex_list_threads`, `codex_read_thread`, `codex_steer_thread`, `codex_interrupt_thread`, and `codex_manage_thread` for full session control.
   - **`claude` / `agy` / custom CLIs**: Unified async job dispatch returning `job_id` immediately with cross-restart job persistence and Git diff summaries. Inherits native local CLI auth by default, and supports declarative custom CLIs or optional API proxy overrides via `config.json`.
+
+- **`Remote Compute` (Local MCP #3, `bin/remote-compute-mcp.sh`)** reads approved nodes and private routes from `opl-fleet`. The host daemon selects LAN or the configured SSH route, runs commands and durable jobs, and delegates WOL and lease-protected sleep to Fleet. GCP Spot VM power uses the host’s gcloud credentials.
 
 ## Prerequisites
 
@@ -49,7 +52,7 @@ The suite consists of **1 native macOS menu bar app + 1 host daemon + 2 decouple
      brew tap gaofeng21cn/one-person-lab
      brew install --cask opl-gemini-companion
      ```
-  2. Open `Gemini Companion.app`. You can copy both Local MCP script paths directly from **Permissions & Diagnostics** in the menu bar.
+  2. Open `Gemini Companion.app`. You can copy all three Local MCP script paths directly from **Permissions & Diagnostics** in the menu bar.
 - **Option B: Build from source**
   ```bash
   npm run doctor
@@ -58,17 +61,17 @@ The suite consists of **1 native macOS menu bar app + 1 host daemon + 2 decouple
 
 *(Headless LaunchAgent alternative without the menu bar app: `OPL_DAEMON_ALLOWED_ROOTS="$HOME" npm run daemon:install`.)*
 
-### Step 2: Add both Local MCP servers in Gemini for Mac
+### Step 2: Add the three Local MCP servers in Gemini for Mac
 
 Open **Gemini for Mac → Task Mode (`⌘.`) → Customize → Connectors → + Add custom app → Local MCP**:
 
-| Field | MCP #1 (Desktop & Browser) | MCP #2 (Multi-CLI Runner) |
-| --- | --- | --- |
-| **Server Name** | `Desktop Control` | `Agent Runner` |
-| **Description** | `Background macOS desktop & CDP browser control (Cua Driver or custom stdio MCP)` | `Host-daemon runner for local coding CLIs (Codex app-server, Claude Code, Antigravity, and custom CLIs)` |
-| **Command** | `/Applications/Gemini Companion.app/Contents/Resources/companion/bin/desktop-mcp.sh` *(or `<repo-path>/bin/desktop-mcp.sh` from source)* | `/Applications/Gemini Companion.app/Contents/Resources/companion/bin/agent-runner-mcp.sh` *(or `<repo-path>/bin/agent-runner-mcp.sh` from source)* |
-| **Sandbox** | Start with `Default mode` (`Custom Access` if socket `EPERM`) | `Custom Access`: grant `/tmp/opl-gemini-companion` to reach the host daemon without enabling host network access in the MCP |
-| **Approvals** | Enable **Allow always** after reload (read-only tools marked non-destructive; click/type actions preserve destructive warnings) | Enable **Allow always** in a new chat after reload (all 11 tools declare `destructiveHint: false`) |
+| Field | MCP #1 (Desktop & Browser) | MCP #2 (Multi-CLI Runner) | MCP #3 (Remote Compute) |
+| --- | --- | --- | --- |
+| **Server Name** | `Desktop Control` | `Agent Runner` | `Remote Compute` |
+| **Description** | `Background macOS desktop & CDP browser control (Cua Driver or custom stdio MCP)` | `Host-daemon runner for local coding CLIs (Codex app-server, Claude Code, Antigravity, and custom CLIs)` | `Run SSH commands, persistent jobs, files and power operations on approved Fleet or cloud hosts` |
+| **Command** | `/Applications/Gemini Companion.app/Contents/Resources/companion/bin/desktop-mcp.sh` *(or `<repo-path>/bin/desktop-mcp.sh` from source)* | `/Applications/Gemini Companion.app/Contents/Resources/companion/bin/agent-runner-mcp.sh` *(or `<repo-path>/bin/agent-runner-mcp.sh` from source)* | `/Applications/Gemini Companion.app/Contents/Resources/companion/bin/remote-compute-mcp.sh` *(or `<repo-path>/bin/remote-compute-mcp.sh` from source)* |
+| **Sandbox** | Start with `Default mode` (`Custom Access` if socket `EPERM`) | `Custom Access`: grant `/tmp/opl-gemini-companion` to reach the host daemon without enabling host network access in the MCP | `Custom Access` grants `/tmp/opl-gemini-companion` for File-Queue IPC |
+| **Approvals** | Enable **Allow always** after reload (read-only tools marked non-destructive; click/type actions preserve destructive warnings) | Enable **Allow always** in a new chat after reload (all 11 tools declare `destructiveHint: false`) | Approve writes, execution, and power actions according to their impact |
 
 Recommended safety & collaboration templates:
 
@@ -151,7 +154,39 @@ export OPL_DESKTOP_MCP_ARGS="-y @playwright/mcp@latest"
 
 *(Note: When `cua-driver` is absent and `OPL_DESKTOP_MCP_BIN` is unset, `desktop-mcp.sh` retains silent fallback support for `dsh --profile cua-mcp` if `dsh` is installed.)*
 
-### 4. Environment Variables Reference
+### 4. Discover or extend Remote Compute hosts
+
+The daemon reads `~/.config/opl-flow/instance.json` and the bound Instance’s `fleet/nodes.json` for approved non-local nodes. It reads private SSH and power routes from `~/.config/opl-flow/fleet/routes.json`. `OPL_FLOW_INSTANCE_POINTER` and `OPL_FLEET_ROUTES_PATH` override those paths on the host. If the one-second LAN TCP probe succeeds, the daemon uses the LAN SSH alias. Otherwise, it uses the configured default SSH route.
+
+Add a cloud host or override Fleet metadata and routes by host ID in `~/.config/opl-gemini-companion/config.json`. `enabled: false` hides a node and blocks calls to it. Unknown configuration fields are ignored.
+
+```json
+{
+  "remote_hosts": {
+    "gcp-tw-spot": {
+      "display_name": "GCP Taiwan Spot VM",
+      "tier": "tier3_cloud_spot",
+      "ssh": "gcp-tw-spot",
+      "tailscale_host": "gcp-tw-spot",
+      "labels": ["linux", "docker", "cloud-spot", "public-ip"],
+      "preferred_for": ["public-webhook", "clean-root-test", "cloud-burst"],
+      "allowed_remote_roots": ["~/workspace"],
+      "power": {
+        "kind": "gcp_instance",
+        "project": "your-gcp-project",
+        "zone": "asia-east1-b",
+        "instance": "gcp-tw-spot"
+      }
+    }
+  }
+}
+```
+
+The host daemon uses non-interactive SSH authentication and the host’s gcloud login. Configure the SSH alias and trust the host key from the host first. The remote host needs Python 3 for commands, files, and background jobs, and Bash for shell commands. Gemini needs access to the file IPC directory. Set `OPL_DAEMON_MODE=required` for a connector that must always use the daemon.
+
+`allowed_remote_roots` limits file reads, file writes, and command working directories on the remote host. Remote processes run with the SSH account’s OS permissions. `remote_compute.command_blacklist` accepts extra regular expressions for command filters. Use `list_remote_hosts` with `probe: true` to distinguish SSH reachability from Tailscale presence. Prefer `argv` with `remote_exec`. Use `remote_job_start` for longer work and read using `remote_job_status` and `next_offset`. Job state and logs live under `~/.opl-remote-jobs`. Confirm the cost and impact before powering a machine on or off. Spot VMs can be preempted.
+
+### 5. Environment Variables Reference
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
