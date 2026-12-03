@@ -79,7 +79,7 @@ Recommended safety & collaboration templates:
 
 | Goal | How to run |
 | --- | --- |
-| **Dispatch a Codex task visible in Codex Desktop** | Call `start_agent_job` (`backend="codex"`, optional `model` and `reasoning_effort="high"`). Open the returned `codex://threads/<id>` directly in Codex Desktop. |
+| **Dispatch a Codex task visible in Codex Desktop** | Call `start_agent_job` (`backend="codex"`, optional `model`, `reasoning_effort="high"`, and `auto_archive`). The returned `codex://threads/<id>` stays live in Codex Desktop while running; fresh threads auto-archive on clean completion by default (resumed `thread_id` or failed/timed-out runs stay unarchived). |
 | **List, inspect, steer, or manage local Codex threads** | Call `codex_list_threads`, `codex_read_thread`, `codex_steer_thread`, `codex_interrupt_thread`, or `codex_manage_thread`. |
 | **Sync context to an existing Codex thread from CLI** | Pass `thread_id: "codex://threads/<id>"`, or run `npm run sync:codex -- --thread <id> --cwd <repo> --message "..."`. |
 | **Run Claude Code, Antigravity, or a custom CLI** | Call `start_agent_job` (`backend="claude"`, `"agy"`, or your custom backend ID), then poll `get_job_status` / `get_job_output` for logs and Git diff summaries. |
@@ -165,6 +165,7 @@ export OPL_DESKTOP_MCP_ARGS="-y @playwright/mcp@latest"
 | `OPL_GATEWAY_CLAUDE_API_KEY` / `_GEMINI_API_KEY` / `_OPENAI_API_KEY` | From config file | Optional per-provider API key overrides |
 | `OPL_CLAUDE_REQUIRE_GATEWAY` | `0` (disabled) | Set to `1` to enforce fail-closed custom gateway routing for `claude` |
 | `OPL_CODEX_IDLE_TIMEOUT_MS` | `120000` | Idle auto-reap timeout (ms) for shared `codex app-server` |
+| `OPL_CODEX_AUTO_ARCHIVE` | `1` (enabled) | Auto-archive fresh (no `thread_id`) Codex threads upon clean completion; set `0` to disable |
 | `OPL_BRIDGE_MAX_CONCURRENT` | `32` | Maximum concurrent async jobs |
 | `OPL_BRIDGE_MAX_HISTORY` | `200` | Sliding retention cap for persisted jobs |
 

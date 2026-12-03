@@ -229,6 +229,19 @@ rl.on('line', (line) => {
   if (msg.method === 'thread/start') {
     threadSeq += 1;
     const tid = '01a22fa0-0000-0000-0000-' + String(threadSeq).padStart(12, '0');
+    threads.set(tid, {
+      id: tid,
+      name: 'Mock job thread #' + threadSeq,
+      preview: 'Mock job preview',
+      cwd: msg.params.cwd || '/tmp/demo-worktree',
+      status: { type: 'idle' },
+      source: 'vscode',
+      ephemeral: Boolean(msg.params.ephemeral),
+      archived: false,
+      createdAt: 1796001000 + threadSeq,
+      updatedAt: 1796001000 + threadSeq,
+      turns: [],
+    });
     send({
       id: msg.id,
       result: {
@@ -267,6 +280,16 @@ rl.on('line', (line) => {
           delta: \`echo[\${model}/\${effort}/\${threadId}]: \${text}\\n\`,
         },
       });
+      if (text === 'SIMULATE_FAIL') {
+        send({
+          method: 'turn/completed',
+          params: {
+            threadId,
+            turn: { id: turnId, status: 'failed', error: { message: 'simulated failure' } },
+          },
+        });
+        return;
+      }
       send({
         method: 'turn/completed',
         params: {
@@ -953,7 +976,7 @@ rl.on('line', (line) => {
     send({ id: msg.id, result: { thread: { id: '01a22fc0-0000-0000-0000-' + String(seq).padStart(12, '0') } } });
     return;
   }
-  if (msg.method === 'thread/unsubscribe') {
+  if (msg.method === 'thread/unsubscribe' || msg.method === 'thread/archive') {
     send({ id: msg.id, result: {} });
     return;
   }
@@ -1451,5 +1474,147 @@ test('startJob defaults to unlimited timeout (no 900s kill), exposes idle_sec/lo
   } finally {
     await client.close();
     fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('codex app-server jobs auto-archive fresh threads on clean completion and preserve resumed, opted-out, or failed threads', async () => {
+  const stateDir = `/tmp/opl-bridge-test-${process.pid}-auto-archive`;
+  fs.rmSync(stateDir, { recursive: true, force: true });
+  fs.mkdirSync(stateDir, { recursive: true });
+  const spawnLogPath = path.join(stateDir, 'spawns.log');
+  const mockAppServer = createMockCodexAppServerScript(stateDir, spawnLogPath);
+
+  const clientDefault = startMcpClient({
+    OPL_BRIDGE_STATE_DIR: stateDir,
+    CODEX_BIN: process.execPath,
+    CODEX_APP_SERVER_ARGS: mockAppServer,
+    OPL_CODEX_IDLE_TIMEOUT_MS: '5000',
+    OPL_DAEMON_MODE: 'off',
+  });
+  try {
+    await clientDefault.call('initialize', { protocolVersion: '2024-11-05' });
+
+    const toolsResp = await clientDefault.call('tools/list');
+    const startTool = toolsResp.result.tools.find((t: any) => t.name === 'start_agent_job');
+    assert.equal(startTool.inputSchema.properties.auto_archive.type, 'boolean');
+
+    // 1) Fresh Codex job (no thread_id) defaults to auto_archive=true and archives on completion
+    const freshResp = await clientDefault.call('tools/call', {
+      name: 'start_agent_job',
+      arguments: { backend: 'codex', workdir: REPO_DIR, prompt: 'fresh-auto-archive' },
+    });
+    const freshJob = JSON.parse(freshResp.result.content[0].text);
+    assert.equal(freshJob.auto_archive, true);
+    const freshDone = await waitForJobDone(clientDefault, freshJob.id);
+    assert.equal(freshDone.status, 'completed');
+    assert.equal(freshDone.auto_archive, true);
+    assert.equal(freshDone.thread_archived, true);
+
+    // 2) Explicit auto_archive=false keeps fresh thread unarchived
+    const optOutResp = await clientDefault.call('tools/call', {
+      name: 'start_agent_job',
+      arguments: {
+        backend: 'codex',
+        workdir: REPO_DIR,
+        prompt: 'fresh-keep-visible',
+        auto_archive: false,
+      },
+    });
+    const optOutJob = JSON.parse(optOutResp.result.content[0].text);
+    assert.equal(optOutJob.auto_archive, false);
+    const optOutDone = await waitForJobDone(clientDefault, optOutJob.id);
+    assert.equal(optOutDone.status, 'completed');
+    assert.equal(optOutDone.thread_archived, false);
+
+    // 3) Resumed thread (thread_id supplied, auto_archive omitted) defaults to false and stays unarchived
+    const resumedResp = await clientDefault.call('tools/call', {
+      name: 'start_agent_job',
+      arguments: {
+        backend: 'codex',
+        workdir: REPO_DIR,
+        thread_id: optOutDone.thread_uri,
+        prompt: 'resume-existing',
+      },
+    });
+    const resumedJob = JSON.parse(resumedResp.result.content[0].text);
+    assert.equal(resumedJob.auto_archive, false);
+    const resumedDone = await waitForJobDone(clientDefault, resumedJob.id);
+    assert.equal(resumedDone.status, 'completed');
+    assert.equal(resumedDone.thread_archived, false);
+
+    // 4) Failed Codex job must NOT be auto-archived even when auto_archive=true
+    const failedResp = await clientDefault.call('tools/call', {
+      name: 'start_agent_job',
+      arguments: { backend: 'codex', workdir: REPO_DIR, prompt: 'SIMULATE_FAIL' },
+    });
+    const failedJob = JSON.parse(failedResp.result.content[0].text);
+    assert.equal(failedJob.auto_archive, true);
+    const failedDone = await waitForJobDone(clientDefault, failedJob.id);
+    assert.equal(failedDone.status, 'failed');
+    assert.equal(failedDone.thread_archived, false);
+
+    const activeList = JSON.parse(
+      (
+        await clientDefault.call('tools/call', {
+          name: 'codex_list_threads',
+          arguments: { archived: false, limit: 20 },
+        })
+      ).result.content[0].text,
+    );
+    const archivedList = JSON.parse(
+      (
+        await clientDefault.call('tools/call', {
+          name: 'codex_list_threads',
+          arguments: { archived: true, limit: 20 },
+        })
+      ).result.content[0].text,
+    );
+    assert.ok(!activeList.threads.some((t: any) => t.thread_id === freshDone.thread_id));
+    assert.ok(archivedList.threads.some((t: any) => t.thread_id === freshDone.thread_id));
+    assert.ok(activeList.threads.some((t: any) => t.thread_id === optOutDone.thread_id));
+    assert.ok(activeList.threads.some((t: any) => t.thread_id === failedDone.thread_id));
+  } finally {
+    await clientDefault.close();
+  }
+
+  // 5) Global env override OPL_CODEX_AUTO_ARCHIVE=0 disables auto-archive by default
+  const stateDirDisabled = `${stateDir}-disabled`;
+  fs.rmSync(stateDirDisabled, { recursive: true, force: true });
+  fs.mkdirSync(stateDirDisabled, { recursive: true });
+  const spawnLogDisabled = path.join(stateDirDisabled, 'spawns.log');
+  const mockDisabled = createMockCodexAppServerScript(stateDirDisabled, spawnLogDisabled);
+  const clientDisabled = startMcpClient({
+    OPL_BRIDGE_STATE_DIR: stateDirDisabled,
+    CODEX_BIN: process.execPath,
+    CODEX_APP_SERVER_ARGS: mockDisabled,
+    OPL_CODEX_IDLE_TIMEOUT_MS: '5000',
+    OPL_CODEX_AUTO_ARCHIVE: '0',
+    OPL_DAEMON_MODE: 'off',
+  });
+  try {
+    await clientDisabled.call('initialize', { protocolVersion: '2024-11-05' });
+    const envOffResp = await clientDisabled.call('tools/call', {
+      name: 'start_agent_job',
+      arguments: { backend: 'codex', workdir: REPO_DIR, prompt: 'env-off-fresh' },
+    });
+    const envOffJob = JSON.parse(envOffResp.result.content[0].text);
+    assert.equal(envOffJob.auto_archive, false);
+    const envOffDone = await waitForJobDone(clientDisabled, envOffJob.id);
+    assert.equal(envOffDone.status, 'completed');
+    assert.equal(envOffDone.thread_archived, false);
+
+    const activeAfter = JSON.parse(
+      (
+        await clientDisabled.call('tools/call', {
+          name: 'codex_list_threads',
+          arguments: { archived: false, limit: 20 },
+        })
+      ).result.content[0].text,
+    );
+    assert.ok(activeAfter.threads.some((t: any) => t.thread_id === envOffDone.thread_id));
+  } finally {
+    await clientDisabled.close();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+    fs.rmSync(stateDirDisabled, { recursive: true, force: true });
   }
 });

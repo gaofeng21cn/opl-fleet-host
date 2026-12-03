@@ -79,7 +79,7 @@ OPL Gemini Companion 为运行在沙盒中的 **Gemini for Mac（Task Mode）** 
 
 | 目标 | 使用方式 |
 | --- | --- |
-| **派发可在 Codex Desktop 接管的任务** | 调用 `start_agent_job`（`backend="codex"`，可选 `model`、`reasoning_effort="high"`），返回 `codex://threads/<id>` 可直接在桌面端打开或继续追问。 |
+| **派发可在 Codex Desktop 接管的任务** | 调用 `start_agent_job`（`backend="codex"`，可选 `model`、`reasoning_effort="high"`、`auto_archive`），返回 `codex://threads/<id>` 在运行中可直接在桌面端实时查看；新开会话成功完成后默认自动归档避免堆积侧栏（失败/超时或传入 `thread_id` 续接会话保持不归档）。 |
 | **列举、查看或纠偏本地 Codex 会话** | 调用 `codex_list_threads`、`codex_read_thread`、`codex_steer_thread`、`codex_interrupt_thread` 或 `codex_manage_thread`。 |
 | **从终端向已有 Codex 会话同步指令** | 传入 `thread_id: "codex://threads/<id>"`，或在终端执行 `npm run sync:codex -- --thread <id> --cwd <项目路径> --message "..."`。 |
 | **使用 Claude Code / Antigravity / 自定义 CLI** | 调用 `start_agent_job`（传入 `backend="claude"`、`backend="agy"` 或自定义后端名），随后用 `get_job_status` / `get_job_output` 读取进度与 Git diff 摘要。 |
@@ -165,6 +165,7 @@ export OPL_DESKTOP_MCP_ARGS="-y @playwright/mcp@latest"
 | `OPL_GATEWAY_CLAUDE_API_KEY` / `_GEMINI_API_KEY` / `_OPENAI_API_KEY` | 读配置文件 | 环境变量方式按端注入自定义 API Key |
 | `OPL_CLAUDE_REQUIRE_GATEWAY` | `0`（关闭） | 设为 `1` 时要求 `claude` 必须配置自定义网关，否则 fail-closed 拦截 |
 | `OPL_CODEX_IDLE_TIMEOUT_MS` | `120000` | 共享 `codex app-server` 空闲自动回收时间（毫秒） |
+| `OPL_CODEX_AUTO_ARCHIVE` | `1`（开启） | 新建（未传 `thread_id`）Codex 任务成功完成后自动归档会话；设为 `0` 关闭 |
 | `OPL_BRIDGE_MAX_CONCURRENT` | `32` | 允许同时运行的异步任务并发上限 |
 | `OPL_BRIDGE_MAX_HISTORY` | `200` | 磁盘与内存滑动保留的历史任务上限 |
 
