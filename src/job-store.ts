@@ -55,6 +55,8 @@ export interface JobRecord {
   started_at: string;
   finished_at: string | null;
   timeout_sec?: number | null;
+  auto_archive?: boolean;
+  thread_archived?: boolean;
   log_path: string;
   meta_path: string;
   git_summary: GitSummary | null;
@@ -79,6 +81,8 @@ export interface JobPublicView {
   idle_sec: number;
   log_bytes: number;
   timeout_sec: number | null;
+  auto_archive?: boolean;
+  thread_archived?: boolean;
   started_at: string;
   finished_at: string | null;
   git_summary: GitSummary | null;
@@ -97,6 +101,7 @@ export interface StartJobOptions {
   profile?: string;
   extraArgs?: string[];
   timeoutSec?: number;
+  autoArchive?: boolean;
 }
 
 export interface JobOutputResult {
@@ -125,6 +130,30 @@ function envNonNegativeInt(name: string, fallback: number): number {
   if (raw === undefined || raw === '') return fallback;
   const num = Number(raw);
   return Number.isInteger(num) && num >= 0 ? num : fallback;
+}
+
+function envBool(name: string, fallback: boolean): boolean {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') return fallback;
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === '0' || normalized === 'false' || normalized === 'no' || normalized === 'off') {
+    return false;
+  }
+  if (normalized === '1' || normalized === 'true' || normalized === 'yes' || normalized === 'on') {
+    return true;
+  }
+  return fallback;
+}
+
+function resolveEffectiveAutoArchive(
+  useCodexAppServer: boolean,
+  normalizedThreadId: string | null,
+  autoArchive?: boolean,
+): boolean {
+  if (!useCodexAppServer) return false;
+  if (typeof autoArchive === 'boolean') return autoArchive;
+  if (normalizedThreadId) return false;
+  return envBool('OPL_CODEX_AUTO_ARCHIVE', true);
 }
 
 function resolveEffectiveTimeoutSec(timeoutSec?: number): number | null {
@@ -431,6 +460,7 @@ export class JobManager {
     profile,
     extraArgs,
     timeoutSec,
+    autoArchive,
   }: StartJobOptions): JobPublicView {
     if (!workdir || !path.isAbsolute(workdir)) {
       throw new Error('workdir must be an absolute path.');
@@ -457,6 +487,11 @@ export class JobManager {
 
     const effectiveTimeoutSec = resolveEffectiveTimeoutSec(timeoutSec);
     const effectiveTimeoutMs = effectiveTimeoutSec === null ? null : effectiveTimeoutSec * 1000;
+    const effectiveAutoArchive = resolveEffectiveAutoArchive(
+      useCodexAppServer,
+      normalizedThreadId,
+      autoArchive,
+    );
 
     const job: JobRecord = {
       id,
@@ -479,6 +514,8 @@ export class JobManager {
       started_at: new Date().toISOString(),
       finished_at: null,
       timeout_sec: effectiveTimeoutSec,
+      auto_archive: effectiveAutoArchive,
+      thread_archived: false,
       log_path: logPath,
       meta_path: metaPath,
       git_summary: null,
@@ -624,6 +661,42 @@ export class JobManager {
         if (completed.threadId) job.thread_id = completed.threadId;
         if (completed.threadUri) job.thread_uri = completed.threadUri;
         if (completed.turnId) job.turn_id = completed.turnId;
+        if (
+          job.status === 'running' &&
+          completed.status !== 'interrupted' &&
+          job.auto_archive &&
+          job.thread_id
+        ) {
+          const hasOtherRunningOnThread = [...this.jobs.values()].some(
+            (other) => other.id !== job.id && other.status === 'running' && other.thread_id === job.thread_id,
+          );
+          if (!hasOtherRunningOnThread) {
+            let archiveTimer: NodeJS.Timeout | undefined;
+            try {
+              await Promise.race([
+                client.manageThread('archive', job.thread_id),
+                new Promise<never>((_, reject) => {
+                  archiveTimer = setTimeout(
+                    () => reject(new Error('thread/archive timed out after 3000ms')),
+                    3000,
+                  );
+                  archiveTimer.unref();
+                }),
+              ]);
+              job.thread_archived = true;
+              logStream.write(
+                `[opl-companion] auto-archived thread ${job.thread_uri || job.thread_id}\n`,
+              );
+            } catch (archiveErr) {
+              job.thread_archived = false;
+              const archiveMsg =
+                archiveErr instanceof Error ? archiveErr.message : String(archiveErr);
+              logStream.write(`[opl-companion warn] auto-archive failed: ${archiveMsg}\n`);
+            } finally {
+              if (archiveTimer) clearTimeout(archiveTimer);
+            }
+          }
+        }
         if (job.status === 'running') {
           job.status = completed.status === 'interrupted' ? 'cancelled' : 'completed';
           job.exit_code = 0;
@@ -855,6 +928,8 @@ export class JobManager {
       idle_sec: idleSec,
       log_bytes: logBytes,
       timeout_sec: job.timeout_sec ?? null,
+      auto_archive: Boolean(job.auto_archive),
+      thread_archived: Boolean(job.thread_archived),
       started_at: job.started_at,
       finished_at: job.finished_at,
       git_summary: job.git_summary,

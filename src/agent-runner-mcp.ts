@@ -115,6 +115,12 @@ function buildTools(backendIds: string[]) {
           description:
             '可选硬超时秒数；默认 0（不设硬超时，由你通过 get_job_status 的 idle_sec/log_bytes 与输出尾部主动判断是否卡住，必要时用 cancel_job 或 codex_steer_thread 介入）；传入正整数（如 3600）则启用上限，最高 86400 秒。',
         },
+        auto_archive: {
+          type: 'boolean',
+          title: '完成后自动归档 Codex 会话',
+          description:
+            '仅对 Codex app-server 任务生效。未传入 thread_id 新建会话时默认 true（运行期间可在 Codex Desktop / OPL Link 实时查看，成功完成后自动归档避免堆积侧栏，可通过环境变量 OPL_CODEX_AUTO_ARCHIVE=0 关闭）；传入 thread_id 续接已有会话时默认 false；任务失败、取消或超时不会自动归档。',
+        },
       },
       required: ['backend', 'workdir', 'prompt'],
       additionalProperties: false,

@@ -67,6 +67,7 @@ export async function executeRunnerTool(
         threadId: args.thread_id as string | undefined,
         profile: args.profile as string | undefined,
         timeoutSec: args.timeout_sec as number | undefined,
+        autoArchive: typeof args.auto_archive === 'boolean' ? args.auto_archive : undefined,
       });
     case 'get_job_status':
       return jobManager.getJobStatus(
