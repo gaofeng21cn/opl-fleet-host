@@ -3,7 +3,7 @@ import { requestDaemon } from './daemon-client.ts';
 import { executeRemoteComputeTool, remoteToolTimeout, remoteTools } from './remote-compute.ts';
 
 type Fields = Record<string, unknown>;
-const serverInfo = { name: 'opl-remote-compute', version: '0.2.3' };
+const serverInfo = { name: 'opl-remote-compute', version: '0.2.4' };
 
 async function call(name: string, args: Fields, forSchema = false) {
   const mode = (process.env.OPL_DAEMON_MODE || 'auto').toLowerCase();

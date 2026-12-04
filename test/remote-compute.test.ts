@@ -71,20 +71,31 @@ function fixture(t: TestContext) {
     'printf "gcloud %s python=%s path=%s\\n" "$*" "${CLOUDSDK_PYTHON:-}" "$PATH" >> "$OPL_TEST_REMOTE_LOG"',
     'if [ "$3" = describe ]; then printf "RUNNING\\n"; fi',
   ].join('\n'));
-  writeExecutable('opl-fleet', 'exit 98');
-  const fleetScripts = path.join(root, 'workspace', 'opl-flow', 'scripts');
-  fs.mkdirSync(path.join(fleetScripts, 'fleet'), { recursive: true });
-  fs.writeFileSync(path.join(fleetScripts, 'opl_fleet.py'), '#!/usr/bin/env python3\n', { mode: 0o700 });
-  fs.writeFileSync(path.join(fleetScripts, 'fleet', 'fleet_common.py'), '');
-  fs.writeFileSync(path.join(fleetScripts, 'fleet', 'fleet_runner.py'), [
-    'import os',
-    'def power_wake(node, routes, wait_seconds):',
-    '    assert routes[node]["power_control"]["kind"] == "wol" and wait_seconds == 0',
-    '    with open(os.environ["OPL_TEST_REMOTE_LOG"], "a") as out: out.write("fleet wake " + node + "\\n")',
-    'def power_sleep(node, routes):',
-    '    assert routes[node]["power_control"]["sleep_command"]',
-    '    raise RuntimeError("refusing sleep while active lease exists")',
-  ].join('\n'));
+  fs.writeFileSync(path.join(bin, 'opl-fleet'), [
+    '#!/usr/bin/env python3',
+    'import json, os, sys',
+    'args = sys.argv[1:]',
+    'if "power" in args:',
+    '    idx = args.index("power")',
+    '    action = args[idx + 1]',
+    '    node = args[idx + 2]',
+    '    assert "--routes" in args and "--json" in args',
+    '    routes_path = args[args.index("--routes") + 1]',
+    '    with open(routes_path, encoding="utf-8") as fh:',
+    '        routes = json.load(fh)["routes"]',
+    '    if action == "wake":',
+    '        assert routes[node]["power_control"]["kind"] == "wol"',
+    '        assert args[args.index("--wait") + 1] == "0"',
+    '        with open(os.environ["OPL_TEST_REMOTE_LOG"], "a", encoding="utf-8") as out:',
+    '            out.write(f"fleet wake {node}\\n")',
+    '        print(json.dumps({"ok": True, "node_id": node}))',
+    '        sys.exit(0)',
+    '    if action == "sleep":',
+    '        assert routes[node]["power_control"]["sleep_command"]',
+    '        print(json.dumps({"schema": "opl_fleet_error.v1", "ok": False, "error_code": "active_lease", "message": "refusing sleep while active lease exists"}))',
+    '        sys.exit(1)',
+    'sys.exit(98)',
+  ].join('\n'), { mode: 0o700 });
   const env = {
     ...process.env,
     PATH: bin + path.delimiter + process.env.PATH,
@@ -326,7 +337,7 @@ test('standalone MCP uses the daemon registry and executes SSH through file IPC'
   const [code] = await once(mcp, 'close');
   assert.equal(code, 0, stderr);
   const messages = stdout.trim().split('\n').map((line) => JSON.parse(line));
-  assert.deepEqual(messages.find((m) => m.id === 1).result.serverInfo, { name: 'opl-remote-compute', version: '0.2.3' });
+  assert.deepEqual(messages.find((m) => m.id === 1).result.serverInfo, { name: 'opl-remote-compute', version: '0.2.4' });
   const tools = messages.find((m) => m.id === 2).result.tools as Array<{ name: string; inputSchema: { properties: { host?: { enum: string[] } } } }>;
   assert.equal(tools.length, 11);
   assert.deepEqual(tools.find((tool) => tool.name === 'remote_exec')?.inputSchema.properties.host?.enum, ['auto', cloudId, fleetId]);
@@ -447,6 +458,14 @@ test('resolves userspace PATH, records terminal job history once, coordinates le
     'elif "lease" in args and "release" in args:',
     '    if os.path.exists(state_file): os.remove(state_file)',
     '    print("{}")',
+    'elif "power" in args and "wake" in args:',
+    '    node = args[args.index("wake") + 1]',
+    '    assert "--routes" in args and "--json" in args and "--wait" in args',
+    '    with open(os.environ["OPL_TEST_REMOTE_LOG"], "a") as out: out.write("fleet wake " + node + "\\n")',
+    '    print(json.dumps({"ok": True, "node_id": node}))',
+    'elif "power" in args and "sleep" in args:',
+    '    print(json.dumps({"schema": "opl_fleet_error.v1", "ok": False, "error_code": "active_lease", "message": "refusing sleep while active lease exists"}))',
+    '    sys.exit(1)',
     'elif "run-record" in args:',
     '    print("{}")',
   ].join('\n'), { mode: 0o700 });

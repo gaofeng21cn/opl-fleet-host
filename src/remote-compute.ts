@@ -83,9 +83,13 @@ function strings(value: unknown): string[] | undefined {
 
 function fleetPaths() {
   const configDir = path.join(home(), '.config', 'opl-flow');
-  const pointer = expandHome(process.env.OPL_FLOW_INSTANCE_POINTER || path.join(configDir, 'instance.json'));
-  const routes = expandHome(process.env.OPL_FLEET_ROUTES_PATH || path.join(configDir, 'fleet', 'routes.json'));
-  return { pointer, routes };
+  const pointerRaw = process.env.OPL_FLEET_INSTANCE_POINTER || process.env.OPL_FLOW_INSTANCE_POINTER;
+  const routesRaw = process.env.OPL_FLEET_ROUTES_PATH || process.env.OPL_FLEET_ROUTES;
+  const stateRaw = process.env.OPL_FLEET_STATE_ROOT;
+  const pointer = expandHome(pointerRaw || path.join(configDir, 'instance.json'));
+  const routes = expandHome(routesRaw || path.join(configDir, 'fleet', 'routes.json'));
+  const stateRoot = stateRaw ? expandHome(stateRaw) : undefined;
+  return { pointer, routes, stateRoot };
 }
 
 function loadRegistry() {
@@ -575,10 +579,11 @@ async function gcloud(host: Host, action: string, timeoutMs: number) {
 
 function fleetExecutable(): string | undefined {
   const pathDirs = (process.env.PATH || '').split(path.delimiter).filter(Boolean);
+  const explicit = string(process.env.OPL_FLEET_BIN);
   const candidates = [
+    ...(explicit ? [expandHome(explicit)] : []),
     path.join(home(), '.local/bin/opl-fleet'),
     ...pathDirs.map((dir) => path.join(dir, 'opl-fleet')),
-    path.join(home(), 'workspace', 'opl-flow', 'scripts', 'opl_fleet.py'),
   ];
   for (const candidate of candidates) {
     try {
@@ -623,11 +628,8 @@ async function recordFleetRunHistory(host: Host, entry: {
   const executable = fleetExecutable();
   if (!executable) return;
   const summary = redactRouteText(host, entry.summary) || 'remote-compute';
-  const baseArgs: string[] = [];
-  const { pointer } = fleetPaths();
-  const instancePath = string(readObject(pointer).path);
-  if (instancePath) baseArgs.push('--instance', expandHome(instancePath));
-  baseArgs.push(
+  const baseArgs: string[] = [
+    ...fleetBaseArgs(),
     'run-record',
     '--run-id', entry.runId,
     '--executed-on', host.id,
@@ -636,7 +638,7 @@ async function recordFleetRunHistory(host: Host, entry: {
     '--command-summary', summary,
     '--started-at', entry.startedAt,
     '--finished-at', entry.finishedAt,
-  );
+  ];
   if (entry.cwd) baseArgs.push('--cwd-label', path.basename(entry.cwd));
   if (entry.exitCode !== null && Number.isInteger(entry.exitCode)) baseArgs.push('--exit-code', String(entry.exitCode));
   if (entry.timedOut) baseArgs.push('--timed-out');
@@ -694,11 +696,16 @@ function cloudMatchesRequirements(host: Host, requires: string[], gpuApi: string
   return true;
 }
 
-function fleetBaseArgs(): string[] {
+function fleetBaseArgs(opts: { includeInstance?: boolean } = {}): string[] {
   const args: string[] = [];
-  const { pointer } = fleetPaths();
-  const instancePath = string(readObject(pointer).path);
-  if (instancePath) args.push('--instance', expandHome(instancePath));
+  const { pointer, routes, stateRoot } = fleetPaths();
+  if (fs.existsSync(pointer)) args.push('--instance-pointer', pointer);
+  if (opts.includeInstance !== false) {
+    const instancePath = string(readObject(pointer).path);
+    if (instancePath) args.push('--instance', expandHome(instancePath));
+  }
+  if (fs.existsSync(routes)) args.push('--routes', routes);
+  if (stateRoot) args.push('--state-root', stateRoot);
   return args;
 }
 
@@ -1037,11 +1044,7 @@ async function selectRemoteHost(hosts: Map<string, Host>, args: Fields) {
   const fleetIds = new Set<string>();
   const executable = fleetExecutable();
   if (executable) {
-    const cliArgs: string[] = [];
-    const { pointer } = fleetPaths();
-    const instancePath = string(readObject(pointer).path);
-    if (instancePath) cliArgs.push('--instance', expandHome(instancePath));
-    cliArgs.push('select');
+    const cliArgs: string[] = [...fleetBaseArgs(), 'select'];
     if (requires.length) cliArgs.push('--requires', requires.join(','));
     if (prefer.length) cliArgs.push('--prefer', prefer.join(','));
     if (minMemoryGb > 0) cliArgs.push('--min-memory-gb', String(minMemoryGb));
@@ -1103,39 +1106,22 @@ async function selectRemoteHost(hosts: Map<string, Host>, args: Fields) {
 }
 
 async function fleetPower(host: Host, action: 'wake' | 'sleep') {
-  const source = path.join(home(), 'workspace', 'opl-flow', 'scripts', 'opl_fleet.py');
   const executable = fleetExecutable();
   if (!executable) throw new Error('宿主机未安装 opl-fleet 电源控制。');
   const env = { ...commandEnv(), PYTHONDONTWRITEBYTECODE: '1' };
-  const { pointer, routes } = fleetPaths();
-  const canonicalPointer = path.join(os.homedir(), '.config', 'opl-flow', 'instance.json');
-  const canonicalRoutes = path.join(os.homedir(), '.config', 'opl-flow', 'fleet', 'routes.json');
-  // The installed Fleet currently reads canonical routes and may chmod them.
-  // Pass a route snapshot to its own power functions for custom paths or broad permissions.
-  const canonical = path.resolve(pointer) === canonicalPointer && path.resolve(routes) === canonicalRoutes && ((fs.statSync(routes, { throwIfNoEntry: false })?.mode ?? 0) & 0o077) === 0;
-  let result: ProcessResult;
-  if (canonical) {
-    result = await run(executable, ['power', action, host.id, ...(action === 'wake' ? ['--wait', '0'] : [])], 25_000, 4096, undefined, env);
-  } else {
-    const realExecutable = fs.realpathSync(executable);
-    const script = realExecutable.endsWith('/opl_fleet.py') ? realExecutable : source;
-    if (!fs.existsSync(script)) throw new Error('使用自定义路由时需要 OPL Flow 的 opl_fleet.py。');
-    // Let Fleet resolve WOL relay and enforce its active lease check on sleep.
-    const adapter = [
-      'import sys, json',
-      'from pathlib import Path',
-      'script, pointer, routes, action, node = sys.argv[1:]',
-      'sys.path.insert(0, str(Path(script).parent))',
-      'from fleet import fleet_common, fleet_runner',
-      'fleet_common.INSTANCE_POINTER_PATH = Path(pointer)',
-      'with open(routes, encoding="utf-8") as f: route_map = json.load(f)["routes"]',
-      'if action == "wake": fleet_runner.power_wake(node, routes=route_map, wait_seconds=0)',
-      'else: fleet_runner.power_sleep(node, routes=route_map)',
-    ].join('\n');
-    result = await run('python3', ['-c', adapter, script, pointer, routes, action, host.id], 25_000, 4096, undefined, env);
-  }
+  const cliArgs = [
+    ...fleetBaseArgs({ includeInstance: false }),
+    'power',
+    action,
+    host.id,
+    ...(action === 'wake' ? ['--wait', '0'] : []),
+    '--json',
+  ];
+  const result = await run(executable, cliArgs, 25_000, 16_384, undefined, env);
   if (result.code === 0) return;
-  if (/active lease/i.test(result.stderr.toString() + result.stdout.toString())) {
+  const payload = parseObject(result.stdout.toString());
+  const combined = [string(payload.message) || '', result.stderr.toString(), result.stdout.toString()].join('\n');
+  if (payload.error_code === 'active_lease' || /active lease/i.test(combined)) {
     throw new Error('opl-fleet 拒绝休眠，主机存在活动租约。');
   }
   throw new Error(result.timedOut ? 'opl-fleet 电源操作超时，请先核对主机状态。'
