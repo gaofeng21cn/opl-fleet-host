@@ -1,6 +1,7 @@
 // Sent with each SSH call. Only the job state is installed on the target host.
 export const REMOTE_WORKER = String.raw`
 import codecs
+import datetime
 import fcntl
 import json
 import os
@@ -10,6 +11,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -109,18 +111,21 @@ def working_directory(options):
 def worker_env():
     env = os.environ.copy()
     existing = [p for p in env.get('PATH', '').split(os.pathsep) if p]
-    seen = set(existing)
     home_dir = Path.home()
-    for extra in (
+    preferred = [
         str(home_dir / '.local' / 'bin'),
         str(home_dir / '.orbstack' / 'bin'),
         '/opt/homebrew/bin',
         '/usr/local/bin',
-    ):
-        if extra not in seen and os.path.isdir(extra):
-            existing.append(extra)
-            seen.add(extra)
-    env['PATH'] = os.pathsep.join(existing)
+    ]
+    merged = []
+    seen = set()
+    for entry in preferred + existing:
+        if entry and entry not in seen:
+            if entry in existing or os.path.isdir(entry):
+                merged.append(entry)
+                seen.add(entry)
+    env['PATH'] = os.pathsep.join(merged)
     return env
 
 def exec_command(options):
@@ -200,6 +205,44 @@ def log_bytes(file, max_bytes, offset, running):
         remainder = 0
     return text, start + len(data) - remainder
 
+def write_terminal_exit(directory, code):
+    atomic_text(directory / 'finished_at', datetime.datetime.now(datetime.timezone.utc).isoformat())
+    atomic_text(directory / 'exit_code', code)
+
+def claim_terminal_event(directory, state):
+    if state.get('status') == 'running':
+        return None
+    marker = directory / 'terminal_recorded'
+    try:
+        fd = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        os.close(fd)
+    except OSError:
+        return None
+    try:
+        meta = json.loads((directory / 'meta.json').read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        meta = {}
+    if not isinstance(meta, dict):
+        meta = {}
+    finished_at = None
+    try:
+        finished_at = (directory / 'finished_at').read_text(encoding='utf-8').strip() or None
+    except OSError:
+        finished_at = None
+    if not finished_at:
+        try:
+            mtime = (directory / 'exit_code').stat().st_mtime
+            finished_at = datetime.datetime.fromtimestamp(mtime, datetime.timezone.utc).isoformat()
+        except OSError:
+            finished_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    return {
+        'started_at': meta.get('started_at'),
+        'finished_at': finished_at,
+        'summary': meta.get('summary'),
+        'cwd': meta.get('cwd'),
+        'lease': meta.get('lease'),
+    }
+
 def job_worker(directory, options, lock_fd):
     # The detached Python process owns the session and runs the login shell in its group.
     # Cancellation is consumed by that owner. A recycled PID cannot receive a signal.
@@ -217,12 +260,12 @@ def job_worker(directory, options, lock_fd):
                         os.killpg(os.getpgrp(), signal.SIGTERM)
                         time.sleep(1)
                         code = proc.poll()
-                        atomic_text(directory / 'exit_code', 137 if code is None else exit_status(code))
+                        write_terminal_exit(directory, 137 if code is None else exit_status(code))
                         os.killpg(os.getpgrp(), signal.SIGKILL)
                     time.sleep(0.1)
-                atomic_text(directory / 'exit_code', exit_status(proc.returncode))
+                write_terminal_exit(directory, exit_status(proc.returncode))
         except OSError:
-            atomic_text(directory / 'exit_code', 126)
+            write_terminal_exit(directory, 126)
 
 def job_directories(root):
     return (entry for entry in root.iterdir() if JOB_ID.fullmatch(entry.name) and not entry.is_symlink() and entry.is_dir())
@@ -258,7 +301,16 @@ def job_tool(action, options, source):
         if not os.path.isdir(options['cwd']):
             raise ToolError('远端工作目录不存在。')
         directory.mkdir(mode=0o700)
-        atomic_text(directory / 'meta.json', json.dumps(dict(job_id=directory.name, created_at=time.time())))
+        meta = dict(
+            job_id=directory.name,
+            created_at=time.time(),
+            started_at=options.get('started_at'),
+            summary=options.get('summary'),
+            cwd=options['cwd'],
+        )
+        if options.get('lease') is not None:
+            meta['lease'] = options['lease']
+        atomic_text(directory / 'meta.json', json.dumps(meta, ensure_ascii=True))
         with (directory / 'running').open('x+b') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             proc = subprocess.Popen(
@@ -289,10 +341,140 @@ def job_tool(action, options, source):
             while state['status'] == 'running' and time.monotonic() < deadline:
                 time.sleep(0.1)
                 state = job_state(directory)
-        return dict(job_id=directory.name, **state)
+        res = dict(job_id=directory.name, **state)
+        event = claim_terminal_event(directory, state)
+        if event is not None:
+            res['_terminal_event'] = event
+        return res
     output, next_offset = log_bytes(directory / 'stdout.log', options['tail'], options.get('offset'), state['status'] == 'running')
     stderr, _ = log_bytes(directory / 'stderr.log', options['tail'], None, state['status'] == 'running')
-    return dict(job_id=directory.name, **state, output=output, stderr=stderr, next_offset=next_offset)
+    res = dict(job_id=directory.name, **state, output=output, stderr=stderr, next_offset=next_offset)
+    event = claim_terminal_event(directory, state)
+    if event is not None:
+        res['_terminal_event'] = event
+    return res
+
+def run_git(repo_dir, args, env, timeout=60):
+    cmd = ['git'] + (['-C', repo_dir] if repo_dir else []) + args
+    return subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+
+def read_capped(handle, max_bytes):
+    handle.seek(0)
+    data = handle.read(max_bytes + 1)
+    truncated = len(data) > max_bytes
+    chunk = data[:max_bytes]
+    return chunk.decode('utf-8', errors='replace'), truncated
+
+def repo_run(options, source):
+    env = worker_env()
+    repo_name = str(options.get('repo_name') or '').strip()
+    if not repo_name or repo_name.startswith('/') or '..' in Path(repo_name).parts:
+        raise ToolError('repo_name 无效。')
+    roots = options.get('roots')
+    ws_spec = options.get('workspace_root') or (roots[0] if roots else '~/workspace')
+    workspace_root = checked_path(ws_spec, roots)
+    os.makedirs(workspace_root, mode=0o700, exist_ok=True)
+    base_repo = checked_path(os.path.join(workspace_root, repo_name), roots)
+    if not os.path.exists(os.path.join(base_repo, '.git')):
+        remote_url = options.get('remote_url')
+        if not remote_url:
+            raise ToolError('远端仓库不存在，请先同步或提供 remote_url。')
+        os.makedirs(os.path.dirname(base_repo), mode=0o700, exist_ok=True)
+        cloned = run_git(None, ['clone', '--', remote_url, base_repo], env, timeout=120)
+        if cloned.returncode != 0:
+            raise ToolError('克隆远端仓库失败: ' + (cloned.stderr or cloned.stdout).strip()[:240])
+    has_origin = run_git(base_repo, ['remote', 'get-url', 'origin'], env, timeout=10).returncode == 0
+    if has_origin:
+        run_git(base_repo, ['fetch', '--prune', 'origin'], env, timeout=60)
+    git_ref = options.get('git_ref')
+    commit = None
+    candidates = [git_ref] if git_ref else ['origin/HEAD', 'origin/main', 'origin/master', 'HEAD']
+    for ref in candidates:
+        res = run_git(base_repo, ['rev-parse', '--verify', f'{ref}^{{commit}}'], env, timeout=15)
+        if res.returncode == 0 and res.stdout.strip():
+            commit = res.stdout.strip()
+            break
+    if commit is None and git_ref and has_origin:
+        run_git(base_repo, ['fetch', 'origin', git_ref], env, timeout=60)
+        for ref in (git_ref, f'origin/{git_ref}', 'FETCH_HEAD'):
+            res = run_git(base_repo, ['rev-parse', '--verify', f'{ref}^{{commit}}'], env, timeout=15)
+            if res.returncode == 0 and res.stdout.strip():
+                commit = res.stdout.strip()
+                break
+    if not commit:
+        raise ToolError('无法解析目标 Git 引用。')
+    wt_root = os.path.join(workspace_root, '.opl-worktrees')
+    os.makedirs(wt_root, mode=0o700, exist_ok=True)
+    slug = re.sub(r'[^A-Za-z0-9._-]+', '-', repo_name).strip('-') or 'repo'
+    wt_path = checked_path(os.path.join(wt_root, f'{slug}-{uuid.uuid4().hex[:12]}'), roots)
+    added = run_git(base_repo, ['worktree', 'add', '--detach', wt_path, commit], env, timeout=60)
+    if added.returncode != 0:
+        raise ToolError('创建隔离 worktree 失败: ' + (added.stderr or added.stdout).strip()[:240])
+    if options.get('mode') == 'job':
+        try:
+            job_opts = {
+                'id': options['id'],
+                'argv': options['argv'],
+                'cwd': wt_path,
+                'roots': roots,
+                'started_at': options.get('started_at'),
+                'summary': options.get('summary'),
+                'lease': options.get('lease'),
+            }
+            res = job_tool('start', job_opts, source)
+            return dict(res, commit=commit, worktree_path=wt_path, worktree_cleaned=False)
+        except Exception:
+            run_git(base_repo, ['worktree', 'remove', '--force', wt_path], env, timeout=30)
+            shutil.rmtree(wt_path, ignore_errors=True)
+            run_git(base_repo, ['worktree', 'prune'], env, timeout=15)
+            raise
+    max_bytes = int(options.get('max_output_bytes') or 32768)
+    timed_out = False
+    code = 0
+    stdout_text = ''
+    stderr_text = ''
+    stdout_trunc = False
+    stderr_trunc = False
+    try:
+        with tempfile.TemporaryFile() as out_f, tempfile.TemporaryFile() as err_f:
+            try:
+                proc = subprocess.Popen(
+                    options['argv'], cwd=wt_path, env=env, stdin=subprocess.DEVNULL,
+                    stdout=out_f, stderr=err_f, start_new_session=True,
+                )
+            except FileNotFoundError:
+                code, stderr_text = 127, '找不到远端命令。'
+            except PermissionError:
+                code, stderr_text = 126, '远端命令权限不足。'
+            else:
+                try:
+                    code = exit_status(proc.wait(timeout=options['timeout']))
+                except subprocess.TimeoutExpired:
+                    timed_out = True
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    proc.wait()
+                    code = 124
+                stdout_text, stdout_trunc = read_capped(out_f, max_bytes)
+                stderr_text, stderr_trunc = read_capped(err_f, max_bytes)
+    finally:
+        if not options.get('keep_worktree'):
+            run_git(base_repo, ['worktree', 'remove', '--force', wt_path], env, timeout=30)
+            shutil.rmtree(wt_path, ignore_errors=True)
+            run_git(base_repo, ['worktree', 'prune'], env, timeout=15)
+    return {
+        'commit': commit,
+        'worktree_path': wt_path,
+        'worktree_cleaned': not os.path.exists(wt_path),
+        'exit_code': code,
+        'timed_out': timed_out,
+        'stdout': stdout_text,
+        'stderr': stderr_text,
+        'stdout_truncated': stdout_trunc,
+        'stderr_truncated': stderr_trunc,
+    }
 
 def main():
     action, options = sys.argv[1], json.loads(sys.argv[2])
@@ -304,6 +486,8 @@ def main():
         job_worker(job_root() / options['id'], options, int(sys.argv[3]))
     elif action == 'cleanup':
         clean_jobs(job_root())
+    elif action == 'repo_run':
+        print(json.dumps(repo_run(options, sys.argv[3] if len(sys.argv) > 3 else None), ensure_ascii=True))
     else:
         print(json.dumps(job_tool(action, options, sys.argv[3] if action == 'start' else None), ensure_ascii=True))
     return 0
