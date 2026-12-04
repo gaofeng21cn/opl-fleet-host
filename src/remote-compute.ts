@@ -17,6 +17,7 @@ type PowerKind = 'wol' | 'gcp_instance' | 'opl_fleet' | 'none';
 interface Host {
   id: string;
   source: Source;
+  isLocal: boolean;
   metadata: Fields;
   route: Fields;
   power: Fields;
@@ -107,14 +108,16 @@ function loadRegistry() {
     const override = object(Object.hasOwn(overrides, id) ? overrides[id] : undefined);
     const fromFleet = node.approved === true;
     const hasOverride = Object.keys(override).length > 0;
-    if (node.local === true || fleetRoute.local === true || override.enabled === false ||
+    if (override.enabled === false ||
         (Object.hasOwn(nodes, id) && !fromFleet) || (!fromFleet && !hasOverride)) continue;
 
+    const isLocal = node.local === true || fleetRoute.local === true || override.local === true;
     const route = { ...(fromFleet ? fleetRoute : {}), ...override };
     const power = object(override.power);
     const fleetPower = object(fleetRoute.power_control);
-    const fleetSleep = fromFleet && Boolean(string(fleetPower.sleep_command));
-    const powerKind = power.kind === 'gcp_instance' ? 'gcp_instance'
+    const fleetSleep = !isLocal && fromFleet && Boolean(string(fleetPower.sleep_command));
+    const powerKind = isLocal ? 'none'
+      : power.kind === 'gcp_instance' ? 'gcp_instance'
       : power.kind === 'none' ? 'none'
       : fromFleet && fleetPower.kind === 'wol' ? 'wol'
       : fromFleet && (fleetSleep || string(fleetPower.kind)) ? 'opl_fleet'
@@ -124,6 +127,7 @@ function loadRegistry() {
     hosts.set(id, {
       id,
       source: fromFleet ? (hasOverride ? 'merged' : 'opl_fleet') : 'companion_config',
+      isLocal,
       metadata: { ...node, ...override, scheduling: { ...object(node.scheduling), ...object(override.scheduling) } },
       route,
       power,
@@ -136,17 +140,18 @@ function loadRegistry() {
 }
 
 function hostSummary(host: Host) {
-  const { id, source, metadata, powerKind } = host;
+  const { id, source, isLocal, metadata, powerKind } = host;
   const scheduling = object(metadata.scheduling);
   return {
     host_id: id,
     source,
+    is_local: isLocal,
     display_name: string(metadata.display_name) || id,
-    tier: string(metadata.tier) || (powerKind === 'gcp_instance' ? 'tier3_cloud_spot' : 'tier2_fleet'),
+    tier: string(metadata.tier) || (isLocal ? 'tier1_host' : powerKind === 'gcp_instance' ? 'tier3_cloud_spot' : 'tier2_fleet'),
     availability_policy: string(metadata.availability_policy) ?? null,
     labels: strings(metadata.labels) ?? [],
     site: string(metadata.site ?? scheduling.site) ?? null,
-    network_tier: string(metadata.network_tier ?? scheduling.network_tier) ?? null,
+    network_tier: string(metadata.network_tier ?? scheduling.network_tier) ?? (isLocal ? 'lan' : null),
     preferred_for: strings(metadata.preferred_for ?? scheduling.preferred_for) ?? [],
     priority: typeof (metadata.priority ?? scheduling.priority) === 'number' ? metadata.priority ?? scheduling.priority : null,
     power_kind: powerKind,
@@ -172,9 +177,9 @@ function commandEnv(): NodeJS.ProcessEnv {
   };
 }
 
-function run(executable: string, args: string[], timeoutMs: number, limit: number, input?: Buffer, env = commandEnv()): Promise<ProcessResult> {
+function run(executable: string, args: string[], timeoutMs: number, limit: number, input?: Buffer, env = commandEnv(), cwd?: string): Promise<ProcessResult> {
   return new Promise((resolve) => {
-    const child = spawn(executable, args, { env, stdio: ['pipe', 'pipe', 'pipe'], detached: true });
+    const child = spawn(executable, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], detached: true });
     let timedOut = false;
     let missing = false;
     const capture = (stream: NodeJS.ReadableStream) => {
@@ -252,6 +257,9 @@ function ssh(alias: string, command: string, timeoutMs: number, limit: number, i
 }
 
 async function probeSsh(host: Host, budgetMs = 5000) {
+  if (host.isLocal) {
+    return { online: true, channel: 'local' as const };
+  }
   const deadline = Date.now() + budgetMs;
   const route = await selectRoute(host, Math.min(1000, budgetMs));
   const remaining = deadline - Date.now();
@@ -517,10 +525,38 @@ function redactRouteText(host: Host, value: string): string {
   return value;
 }
 
+function localPythonExecutable(): string {
+  for (const candidate of ['/opt/homebrew/bin/python3', '/usr/bin/python3']) {
+    try {
+      fs.accessSync(candidate, fs.constants.X_OK);
+      if (fs.statSync(candidate).isFile()) return candidate;
+    } catch {
+      // try next python3 candidate
+    }
+  }
+  return resolveExecutable('OPL_LOCAL_PYTHON_BIN', 'python3') || 'python3';
+}
+
 async function runWorker(host: Host, action: string, fields: Fields, timeoutMs: number, limit: number, input?: Buffer) {
+  const options = JSON.stringify({ ...fields, roots: host.roots });
+  if (host.isLocal) {
+    const args = ['-c', REMOTE_WORKER, action, options];
+    if (action === 'start' || (action === 'repo_run' && fields.mode === 'job')) args.push(REMOTE_WORKER);
+    const localHome = home();
+    const result = await run(
+      localPythonExecutable(),
+      args,
+      timeoutMs,
+      limit,
+      input,
+      { ...commandEnv(), HOME: localHome },
+      localHome,
+    );
+    if (result.missing) throw new Error('宿主机无法启动 python3。');
+    return { result, channel: 'local' as const };
+  }
   const route = await selectRoute(host);
   if (!route.alias) throw new Error('该主机没有可用的 SSH 路由。');
-  const options = JSON.stringify({ ...fields, roots: host.roots });
   const script = ['python3', '-c', quote(REMOTE_WORKER), quote(action), quote(options)];
   if (action === 'start' || (action === 'repo_run' && fields.mode === 'job')) script.push(quote(REMOTE_WORKER));
   const command = script.join(' ');
@@ -1153,7 +1189,7 @@ async function fleetPower(host: Host, action: 'wake' | 'sleep') {
 
 async function waitForSsh(host: Host, seconds: number) {
   const deadline = Date.now() + seconds * 1000;
-  let state: { online: boolean; channel: 'lan' | 'tailscale_or_ssh' | null } = { online: false, channel: null };
+  let state: { online: boolean; channel: 'lan' | 'tailscale_or_ssh' | 'local' | null } = { online: false, channel: null };
   while (Date.now() < deadline) {
     state = await probeSsh(host, Math.min(4000, deadline - Date.now()));
     if (state.online) break;
@@ -1273,7 +1309,7 @@ export function remoteTools(hostIds: string[], preferTags: string[] = []) {
   }
 
   return [
-    tool('list_remote_hosts', '发现已批准的远端算力，可选探测 SSH 和 Tailscale。', true, false, { probe: bool }, []),
+    tool('list_remote_hosts', '发现已批准的远端及宿主机算力，可选探测连通性与 Tailscale。', true, false, { probe: bool }, []),
     tool('select_remote_host', '基于能力、专长标签、内存/GPU 需求与网络局部性筛选并排序最佳远端算力节点（优先复用 opl-fleet 评分，不可用时回退本地注册表评分）。', true, false,
       {
         requires: requiresProp,
@@ -1288,7 +1324,7 @@ export function remoteTools(hostIds: string[], preferTags: string[] = []) {
       }, []),
     tool('remote_host_power', '查询、唤醒或停止登记主机。stop 会停止 GCP 虚拟机或令 Fleet 主机休眠，先获得用户确认。',
       false, false, { action: { type: 'string', enum: ['status', 'wake', 'stop'] }, wait_sec: numeric(0, 600, 60) }, ['host', 'action']),
-    tool('remote_exec', '通过 SSH 运行短命令。提供 argv（推荐）或 command（二选一），command 由远端 bash -lc 执行。支持 host="auto" 一键选机与可选 Fleet 租约。',
+    tool('remote_exec', '在已批准目标节点运行短命令（远端经 SSH，本机节点直接在宿主机执行）。提供 argv（推荐）或 command（二选一），支持 host="auto" 一键选机与可选 Fleet 租约。',
       false, true, { command: { type: 'string', description: commandDesc }, argv: argvProp, cwd: text,
         timeout_sec: numeric(1, 600, 30), max_output_bytes: numeric(1, MAX_OUTPUT, 32768), ...selectionProps }, ['host'],
       {}, true),

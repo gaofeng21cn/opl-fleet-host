@@ -138,17 +138,23 @@ test('loads approved OPL Fleet nodes, merges optional overrides and keeps routes
   fixture(t);
   const data = await remoteCall<{ hosts: unknown[] }>('list_remote_hosts', { future: 'ignored' });
   assert.deepEqual(data.hosts, [
-    { host_id: cloudId, source: 'companion_config', display_name: 'Taiwan Spot', tier: 'tier3_cloud_spot',
+    { host_id: cloudId, source: 'companion_config', is_local: false, display_name: 'Taiwan Spot', tier: 'tier3_cloud_spot',
       availability_policy: null, labels: [], site: null, network_tier: null, preferred_for: [], priority: null,
       power_kind: 'gcp_instance', sleep_configured: false },
-    { host_id: fleetId, source: 'merged', display_name: 'GPU Workstation', tier: 'tier2_fleet',
+    { host_id: 'local-node', source: 'opl_fleet', is_local: true, display_name: 'local-node', tier: 'tier1_host',
+      availability_policy: null, labels: [], site: null, network_tier: 'lan', preferred_for: [], priority: null,
+      power_kind: 'none', sleep_configured: false },
+    { host_id: 'self-node', source: 'opl_fleet', is_local: true, display_name: 'self-node', tier: 'tier1_host',
+      availability_policy: null, labels: [], site: null, network_tier: 'lan', preferred_for: [], priority: null,
+      power_kind: 'none', sleep_configured: false },
+    { host_id: fleetId, source: 'merged', is_local: false, display_name: 'GPU Workstation', tier: 'tier2_fleet',
       availability_policy: 'on_demand', labels: ['linux', 'gpu'], site: 'home', network_tier: 'lan',
       preferred_for: ['gpu'], priority: 800, power_kind: 'wol', sleep_configured: true },
   ]);
   for (const privateValue of [address, mac, '192.0.2.255', 'secret-from-route', 'lan-route', 'workstation-tail']) {
     assert.ok(!JSON.stringify(data).includes(privateValue));
   }
-  for (const host of [address, 'missing', 'unapproved', 'self-node', 'disabled-mac', '-oProxyCommand', 'route-without-approval']) {
+  for (const host of [address, 'missing', 'unapproved', 'disabled-mac', '-oProxyCommand', 'route-without-approval']) {
     await assert.rejects(remoteCall('remote_exec', { host, argv: ['true'] }), /host_id/);
   }
 });
@@ -340,8 +346,8 @@ test('standalone MCP uses the daemon registry and executes SSH through file IPC'
   assert.deepEqual(messages.find((m) => m.id === 1).result.serverInfo, { name: 'opl-remote-compute', version: '0.2.4' });
   const tools = messages.find((m) => m.id === 2).result.tools as Array<{ name: string; inputSchema: { properties: { host?: { enum: string[] } } } }>;
   assert.equal(tools.length, 11);
-  assert.deepEqual(tools.find((tool) => tool.name === 'remote_exec')?.inputSchema.properties.host?.enum, ['auto', cloudId, fleetId]);
-  assert.deepEqual(tools.find((tool) => tool.name === 'remote_repo_run')?.inputSchema.properties.host?.enum, ['auto', cloudId, fleetId]);
+  assert.deepEqual(tools.find((tool) => tool.name === 'remote_exec')?.inputSchema.properties.host?.enum, ['auto', cloudId, 'local-node', 'self-node', fleetId]);
+  assert.deepEqual(tools.find((tool) => tool.name === 'remote_repo_run')?.inputSchema.properties.host?.enum, ['auto', cloudId, 'local-node', 'self-node', fleetId]);
   const result = messages.find((m) => m.id === 3).result;
   assert.equal(result.isError, undefined, JSON.stringify(result));
   assert.equal(JSON.parse(result.content[0].text).stdout, 'file-ipc');
@@ -386,8 +392,8 @@ test('select_remote_host ranks via opl-fleet and falls back cleanly while record
     candidates: Array<{ host_id: string; selection_status: string; score: number }>;
   }>('select_remote_host', { prefer: ['gpu'], include_cloud: true });
   assert.equal(selected.source, 'opl_fleet');
-  assert.equal(selected.recommended_host_id, fleetId);
-  assert.equal(selected.candidates.some((entry) => entry.host_id === 'self-node'), false);
+  assert.equal(selected.recommended_host_id, 'self-node');
+  assert.equal(selected.candidates.some((entry) => entry.host_id === 'self-node'), true);
   assert.equal(selected.candidates.find((entry) => entry.host_id === fleetId)?.selection_status, 'online_drifted');
 
   // Verify userspace PATH enrichment in REMOTE_WORKER for argv execution (e.g. ~/.local/bin, ~/.orbstack/bin)
@@ -755,4 +761,120 @@ test('remoteTools schema avoids top-level combinators and MCP tools/list exposes
   assert.ok(repoTool);
   assert.equal('oneOf' in repoTool.inputSchema, false);
   assert.deepEqual(repoTool.inputSchema.properties.prefer.items?.enum, ['general', 'gpu']);
+});
+
+test('approved local host executes directly via python3 without ssh and rejects sleep/wake', async (t) => {
+  const { root, bin, log } = fixture(t);
+
+  const probe = await remoteCall<{ hosts: Array<Record<string, unknown>> }>('list_remote_hosts', { probe: true });
+  const selfNode = probe.hosts.find((entry) => entry.host_id === 'self-node');
+  assert.equal(selfNode?.is_local, true);
+  assert.equal(selfNode?.online, true);
+  assert.equal(selfNode?.channel, 'local');
+
+  // Reset log after probing non-local hosts so we verify self-node operations never touch ssh
+  fs.rmSync(log, { force: true });
+
+  const execRes = await remoteCall<{ host_id: string; channel: string; exit_code: number; stdout: string }>(
+    'remote_exec',
+    { host: 'self-node', argv: ['pwd'] },
+  );
+  assert.equal(execRes.host_id, 'self-node');
+  assert.equal(execRes.channel, 'local');
+  assert.equal(execRes.exit_code, 0);
+  assert.equal(fs.realpathSync(execRes.stdout.trim()), fs.realpathSync(root));
+
+  // Verify high-risk guardrails still apply to local host execution
+  await assert.rejects(
+    remoteCall('remote_exec', { host: 'self-node', command: 'rm -rf /etc' }),
+    /高危/,
+  );
+
+  // Verify file write/read and background jobs run directly on local host
+  await remoteCall('remote_write_file', { host: 'self-node', path: '~/local-note.txt', content: 'host-ok' });
+  const readRes = await remoteCall<{ content: string }>('remote_read_file', { host: 'self-node', path: '~/local-note.txt' });
+  assert.equal(readRes.content, 'host-ok');
+
+  const started = await remoteCall<{ job_id: string }>('remote_job_start', {
+    host: 'self-node',
+    command: 'printf local-job-done',
+  });
+  let statusRes: { status: string; output: string } = { status: 'running', output: '' };
+  for (let i = 0; i < 40; i += 1) {
+    statusRes = await remoteCall('remote_job_status', { host: 'self-node', job_id: started.job_id });
+    if (statusRes.status !== 'running') break;
+    await delay(50);
+  }
+  assert.equal(statusRes.status, 'completed');
+  assert.equal(statusRes.output, 'local-job-done');
+
+  // Power status works, while wake/stop are blocked for local host safety
+  const powerStatus = await remoteCall<{ online: boolean; channel: string; power_kind: string }>(
+    'remote_host_power',
+    { host: 'self-node', action: 'status' },
+  );
+  assert.equal(powerStatus.online, true);
+  assert.equal(powerStatus.channel, 'local');
+  assert.equal(powerStatus.power_kind, 'none');
+  await assert.rejects(remoteCall('remote_host_power', { host: 'self-node', action: 'stop' }), /未配置此电源操作/);
+  await assert.rejects(remoteCall('remote_host_power', { host: 'self-node', action: 'wake' }), /未配置此电源操作/);
+
+  // host="auto" chooses local host when opl-fleet select ranks it #1
+  fs.writeFileSync(path.join(bin, 'opl-fleet'), [
+    '#!/usr/bin/env python3',
+    'import json, sys',
+    'args = sys.argv[1:]',
+    'if "select" in args:',
+    '    print(json.dumps({"nodes": [{"node_id": "self-node", "selection_status": "online", "score": 1100, "network_tier": "lan"}]}))',
+    'elif "run-record" in args:',
+    '    print("{}")',
+  ].join('\n'), { mode: 0o700 });
+
+  const autoLocal = await remoteCall<{ host_id: string; channel: string; stdout: string }>(
+    'remote_exec',
+    { host: 'auto', prefer: ['apple-gui'], argv: ['printf', '%s', 'auto-host-ok'], acquire_lease: false },
+  );
+  assert.equal(autoLocal.host_id, 'self-node');
+  assert.equal(autoLocal.channel, 'local');
+  assert.equal(autoLocal.stdout, 'auto-host-ok');
+
+  // Confirm self-node probe/exec/file/job never invoked ssh
+  const sshLog = fs.existsSync(log) ? fs.readFileSync(log, 'utf8') : '';
+  assert.equal(sshLog.includes('ssh '), false);
+});
+
+test('space-free symlink launcher resolves companion repo even across symlinked paths with spaces', async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opl-symlink-test-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  const spacedBundle = path.join(tmpDir, 'Gemini Companion.app', 'Contents', 'Resources');
+  fs.mkdirSync(spacedBundle, { recursive: true });
+  const spacedRepoLink = path.join(spacedBundle, 'companion');
+  fs.symlinkSync(repo, spacedRepoLink);
+
+  const spaceFreeBin = path.join(tmpDir, 'opl-remote-compute-mcp');
+  fs.symlinkSync(path.join(spacedRepoLink, 'bin', 'remote-compute-mcp.sh'), spaceFreeBin);
+
+  const mcp = spawn(spaceFreeBin, [], {
+    cwd: tmpDir,
+    env: { ...process.env, OPL_DAEMON_MODE: 'off' },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  let stdout = '';
+  let stderr = '';
+  mcp.stdout.on('data', (chunk: Buffer) => { stdout += chunk.toString(); });
+  mcp.stderr.on('data', (chunk: Buffer) => { stderr += chunk.toString(); });
+  mcp.stdin.write(JSON.stringify({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'initialize',
+    params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'symlink-test', version: '1' } },
+  }) + '\n');
+  mcp.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }) + '\n');
+  mcp.stdin.end();
+  const [code] = await once(mcp, 'close');
+  assert.equal(code, 0, stderr);
+  const lines = stdout.trim().split('\n').map((line) => JSON.parse(line));
+  assert.equal(lines[0].result.serverInfo.name, 'opl-remote-compute');
+  assert.equal(lines[1].result.tools.length, 11);
 });

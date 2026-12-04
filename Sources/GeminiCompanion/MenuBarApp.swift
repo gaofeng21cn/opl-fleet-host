@@ -137,6 +137,9 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         statusItem = item
         updateStatusButton(latestSnapshot)
 
+        // Maintain space-free ~/.local/bin symlinks for GUI clients (e.g. Gemini for Mac Connectors)
+        ensureSpaceFreeMcpSymlinks()
+
         // Start App-hosted daemon so child agents inherit this .app's TCC permissions
         ensureHostedDaemonRunning()
         refreshStatusAsync(checkFdaPrompt: true)
@@ -847,20 +850,49 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         updater.automaticallyChecksForUpdates.toggle()
     }
 
+    private func ensureSpaceFreeMcpSymlinks() {
+        let fm = FileManager.default
+        let binDir = "\(NSHomeDirectory())/.local/bin"
+        try? fm.createDirectory(atPath: binDir, withIntermediateDirectories: true)
+        let mappings = [
+            ("opl-desktop-mcp", "desktop-mcp.sh"),
+            ("opl-agent-runner-mcp", "agent-runner-mcp.sh"),
+            ("opl-remote-compute-mcp", "remote-compute-mcp.sh"),
+        ]
+        for (linkName, scriptName) in mappings {
+            let target = "\(runtimeLocation.path)/bin/\(scriptName)"
+            guard fm.isExecutableFile(atPath: target) else { continue }
+            let linkPath = "\(binDir)/\(linkName)"
+            if let existing = try? fm.destinationOfSymbolicLink(atPath: linkPath), existing == target {
+                continue
+            }
+            try? fm.removeItem(atPath: linkPath)
+            try? fm.createSymbolicLink(atPath: linkPath, withDestinationPath: target)
+        }
+    }
+
+    private func preferredMcpPath(symlinkName: String, scriptName: String) -> String {
+        let linkPath = "\(NSHomeDirectory())/.local/bin/\(symlinkName)"
+        if FileManager.default.isExecutableFile(atPath: linkPath) {
+            return linkPath
+        }
+        return "\(runtimeLocation.path)/bin/\(scriptName)"
+    }
+
     @objc private func copyDesktopMcpPath() {
-        let path = "\(runtimeLocation.path)/bin/desktop-mcp.sh"
+        let path = preferredMcpPath(symlinkName: "opl-desktop-mcp", scriptName: "desktop-mcp.sh")
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(path, forType: .string)
     }
 
     @objc private func copyRunnerMcpPath() {
-        let path = "\(runtimeLocation.path)/bin/agent-runner-mcp.sh"
+        let path = preferredMcpPath(symlinkName: "opl-agent-runner-mcp", scriptName: "agent-runner-mcp.sh")
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(path, forType: .string)
     }
 
     @objc private func copyRemoteComputeMcpPath() {
-        let path = "\(runtimeLocation.path)/bin/remote-compute-mcp.sh"
+        let path = preferredMcpPath(symlinkName: "opl-remote-compute-mcp", scriptName: "remote-compute-mcp.sh")
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(path, forType: .string)
     }
