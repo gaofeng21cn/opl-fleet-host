@@ -378,6 +378,17 @@ test('select_remote_host ranks via opl-fleet and falls back cleanly while record
   assert.equal(selected.candidates.some((entry) => entry.host_id === 'self-node'), false);
   assert.equal(selected.candidates.find((entry) => entry.host_id === fleetId)?.selection_status, 'online_drifted');
 
+  // Verify userspace PATH enrichment in REMOTE_WORKER for argv execution (e.g. ~/.local/bin, ~/.orbstack/bin)
+  const remoteLocalBin = path.join(remote, '.local', 'bin');
+  fs.mkdirSync(remoteLocalBin, { recursive: true });
+  fs.writeFileSync(path.join(remoteLocalBin, 'opl-remote-smoke-tool'), '#!/bin/sh\necho userspace-bin-ok\n', { mode: 0o700 });
+  const userspaceOk = await remoteCall<{ exit_code: number; stdout: string }>('remote_exec', {
+    host: fleetId,
+    argv: ['opl-remote-smoke-tool'],
+  });
+  assert.equal(userspaceOk.exit_code, 0);
+  assert.equal(userspaceOk.stdout, 'userspace-bin-ok\n');
+
   // Verify run-record is invoked with redacted command summary
   await remoteCall('remote_exec', {
     host: fleetId,
