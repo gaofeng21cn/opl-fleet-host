@@ -315,16 +315,27 @@ if (daemonStatus.running) {
 const remoteCounts = remoteHostCounts();
 console.log(`   - 已启用远程节点       : opl-fleet ${remoteCounts.fleet}，config.json ${remoteCounts.config}，其中合并 ${remoteCounts.merged}`);
 
-const recommendedRemoteScript = hasBundledRuntime && fs.existsSync(bundledRemoteScript)
-  ? bundledRemoteScript
-  : remoteScript;
+const localBinDir = path.join(USER_HOME, '.local', 'bin');
+const symlinkDesktop = path.join(localBinDir, 'opl-desktop-mcp');
+const symlinkRunner = path.join(localBinDir, 'opl-agent-runner-mcp');
+const symlinkRemote = path.join(localBinDir, 'opl-remote-compute-mcp');
 
-const recommendedDesktopScript = hasBundledRuntime && fs.existsSync(bundledDesktopScript)
-  ? bundledDesktopScript
-  : desktopScript;
-const recommendedRunnerScript = hasBundledRuntime && fs.existsSync(bundledRunnerScript)
-  ? bundledRunnerScript
-  : runnerScript;
+const recommendedRemoteScript = fs.existsSync(symlinkRemote)
+  ? symlinkRemote
+  : hasBundledRuntime && fs.existsSync(bundledRemoteScript)
+    ? bundledRemoteScript
+    : remoteScript;
+
+const recommendedDesktopScript = fs.existsSync(symlinkDesktop)
+  ? symlinkDesktop
+  : hasBundledRuntime && fs.existsSync(bundledDesktopScript)
+    ? bundledDesktopScript
+    : desktopScript;
+const recommendedRunnerScript = fs.existsSync(symlinkRunner)
+  ? symlinkRunner
+  : hasBundledRuntime && fs.existsSync(bundledRunnerScript)
+    ? bundledRunnerScript
+    : runnerScript;
 
 console.log('\n5) Gemini for Mac Local MCP 推荐配置\n');
 console.log('   [MCP #1] 桌面与浏览器操控');

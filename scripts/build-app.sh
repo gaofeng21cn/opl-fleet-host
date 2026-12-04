@@ -223,4 +223,11 @@ if (( INSTALL_APP )); then
   rm -rf "$TARGET"
   mv "$STAGING" "$TARGET"
   echo "[opl-gemini-companion] Installed: $TARGET"
+
+  LOCAL_BIN_DIR="$HOME/.local/bin"
+  mkdir -p "$LOCAL_BIN_DIR"
+  ln -sfn "$TARGET/Contents/Resources/companion/bin/desktop-mcp.sh" "$LOCAL_BIN_DIR/opl-desktop-mcp"
+  ln -sfn "$TARGET/Contents/Resources/companion/bin/agent-runner-mcp.sh" "$LOCAL_BIN_DIR/opl-agent-runner-mcp"
+  ln -sfn "$TARGET/Contents/Resources/companion/bin/remote-compute-mcp.sh" "$LOCAL_BIN_DIR/opl-remote-compute-mcp"
+  echo "[opl-gemini-companion] Linked space-free MCP commands in $LOCAL_BIN_DIR"
 fi

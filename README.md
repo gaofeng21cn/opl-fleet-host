@@ -73,7 +73,7 @@ OPL Gemini Companion 为运行在沙盒中的 **Gemini for Mac（Task Mode）** 
 | --- | --- | --- | --- |
 | **Server Name** | `Desktop Control` | `Agent Runner` | `Remote Compute` |
 | **Description** | `Background macOS desktop & CDP browser control (Cua Driver or custom stdio MCP)` | `Host-daemon runner for local coding CLIs (Codex app-server, Claude Code, Antigravity, and custom CLIs)` | `Run SSH commands, persistent jobs, files and power operations on approved Fleet or cloud hosts` |
-| **Command** | `/Applications/Gemini Companion.app/Contents/Resources/companion/bin/desktop-mcp.sh` *（开发模式可用 `<仓库路径>/bin/desktop-mcp.sh`）* | `/Applications/Gemini Companion.app/Contents/Resources/companion/bin/agent-runner-mcp.sh` *（开发模式可用 `<仓库路径>/bin/agent-runner-mcp.sh`）* | `/Applications/Gemini Companion.app/Contents/Resources/companion/bin/remote-compute-mcp.sh` *（开发模式可用 `<仓库路径>/bin/remote-compute-mcp.sh`）* |
+| **Command** | `~/.local/bin/opl-desktop-mcp` *（无空格软链；源码调试可用 `<仓库路径>/bin/desktop-mcp.sh`，请避免填写含空格的 `/Applications/Gemini Companion.app/...`）* | `~/.local/bin/opl-agent-runner-mcp` *（无空格软链；源码调试可用 `<仓库路径>/bin/agent-runner-mcp.sh`）* | `~/.local/bin/opl-remote-compute-mcp` *（无空格软链；源码调试可用 `<仓库路径>/bin/remote-compute-mcp.sh`）* |
 | **Sandbox** | `Custom Access`：放行 `/tmp/opl-gemini-companion`（经宿主机守护进程文件 IPC 桥接 Cua Driver，无需给 MCP 开网络权限） | `Custom Access`：放行 `/tmp/opl-gemini-companion`（连接宿主机守护进程即可，无需给 MCP 开高危网络权限） | `Custom Access` 放行 `/tmp/opl-gemini-companion` 文件队列 IPC |
 | **审批设置** | 重载后按需开启 **Allow always**（自动放行只读工具，保留点击/输入等写入提示） | 重载并新开对话后开启 **Allow always**（全部 11 个工具均标记 `destructiveHint: false`） | 根据影响确认文件写入、命令执行与电源操作 |
 
