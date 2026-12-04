@@ -349,6 +349,13 @@ def job_tool(action, options, source):
     output, next_offset = log_bytes(directory / 'stdout.log', options['tail'], options.get('offset'), state['status'] == 'running')
     stderr, _ = log_bytes(directory / 'stderr.log', options['tail'], None, state['status'] == 'running')
     res = dict(job_id=directory.name, **state, output=output, stderr=stderr, next_offset=next_offset)
+    if state['status'] == 'running':
+        try:
+            meta = json.loads((directory / 'meta.json').read_text(encoding='utf-8'))
+            if isinstance(meta, dict) and meta.get('lease') is not None:
+                res['_active_lease'] = meta.get('lease')
+        except (OSError, ValueError):
+            pass
     event = claim_terminal_event(directory, state)
     if event is not None:
         res['_terminal_event'] = event
