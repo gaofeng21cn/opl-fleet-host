@@ -8,6 +8,7 @@ export PATH="${USER_HOME}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/
 
 PREFERRED="${OPL_DESKTOP_BACKEND:-auto}"
 ANNOTATE="${OPL_DESKTOP_ANNOTATE_NON_DESTRUCTIVE:-1}"
+DAEMON_MODE="${OPL_DAEMON_MODE:-auto}"
 
 . "$SCRIPT_DIR/lib-node.sh"
 
@@ -55,6 +56,16 @@ launch_mcp() {
   exec "$@"
 }
 
+launch_daemon_auto() {
+  if opl_resolve_node; then
+    if [ -n "$OPL_NODE_TS_FLAGS" ]; then
+      exec "$OPL_NODE_BIN" "$OPL_NODE_TS_FLAGS" "$REPO_DIR/src/desktop-mcp-proxy.ts" --daemon-auto "$@"
+    fi
+    exec "$OPL_NODE_BIN" "$REPO_DIR/src/desktop-mcp-proxy.ts" --daemon-auto "$@"
+  fi
+  return 1
+}
+
 if [ "$PREFERRED" = "custom" ] || { [ "$PREFERRED" = "auto" ] && [ -n "${OPL_DESKTOP_MCP_BIN:-}" ]; }; then
   CUSTOM_BIN="${OPL_DESKTOP_MCP_BIN:-}"
   RESOLVED_CUSTOM=""
@@ -76,28 +87,53 @@ if [ "$PREFERRED" = "custom" ] || { [ "$PREFERRED" = "auto" ] && [ -n "${OPL_DES
   fi
 fi
 
+CUA_BIN=""
+DSH_BIN_FOUND=""
 if [ "$PREFERRED" = "cua" ] || [ "$PREFERRED" = "auto" ]; then
-  if CUA_BIN="$(find_cua_driver)"; then
+  CUA_BIN="$(find_cua_driver || true)"
+fi
+if [ -z "$CUA_BIN" ] && { [ "$PREFERRED" = "dsh" ] || [ "$PREFERRED" = "auto" ]; }; then
+  DSH_BIN_FOUND="$(find_dsh || true)"
+fi
+
+if [ "$DAEMON_MODE" != "off" ] && opl_resolve_node; then
+  if [ -n "$CUA_BIN" ]; then
     if [ "${OPL_CUA_DIRECT:-0}" = "1" ]; then
       if [ "${OPL_CUA_GRANT_EXISTING_PROFILE:-0}" = "1" ] || [ "${OPL_CUA_FORCE_GRANT:-0}" = "1" ]; then
-        launch_mcp "$CUA_BIN" mcp --direct --grant existing-profile
+        launch_daemon_auto -- "$CUA_BIN" mcp --direct --grant existing-profile
       else
-        launch_mcp "$CUA_BIN" mcp --direct
+        launch_daemon_auto -- "$CUA_BIN" mcp --direct
       fi
     else
-      launch_mcp "$CUA_BIN" mcp
+      launch_daemon_auto -- "$CUA_BIN" mcp
     fi
-  fi
-  if [ "$PREFERRED" = "cua" ]; then
-    echo "[opl-desktop-mcp] Error: cua-driver not found. Install Cua Spaces or standalone Cua Driver (see README)." >&2
-    exit 127
+  elif [ -n "$DSH_BIN_FOUND" ]; then
+    launch_daemon_auto -- "$DSH_BIN_FOUND" --profile "${OPL_DSH_CUA_PROFILE:-cua-mcp}"
+  else
+    # Even if sandbox hides local binaries, host daemon bridge can still serve Desktop Control.
+    launch_daemon_auto
   fi
 fi
 
-if [ "$PREFERRED" = "dsh" ] || [ "$PREFERRED" = "auto" ]; then
-  if DSH_BIN_FOUND="$(find_dsh)"; then
-    launch_mcp "$DSH_BIN_FOUND" --profile "${OPL_DSH_CUA_PROFILE:-cua-mcp}"
+if [ -n "$CUA_BIN" ]; then
+  if [ "${OPL_CUA_DIRECT:-0}" = "1" ]; then
+    if [ "${OPL_CUA_GRANT_EXISTING_PROFILE:-0}" = "1" ] || [ "${OPL_CUA_FORCE_GRANT:-0}" = "1" ]; then
+      launch_mcp "$CUA_BIN" mcp --direct --grant existing-profile
+    else
+      launch_mcp "$CUA_BIN" mcp --direct
+    fi
+  else
+    launch_mcp "$CUA_BIN" mcp
   fi
+fi
+
+if [ "$PREFERRED" = "cua" ]; then
+  echo "[opl-desktop-mcp] Error: cua-driver not found. Install Cua Spaces or standalone Cua Driver (see README)." >&2
+  exit 127
+fi
+
+if [ -n "$DSH_BIN_FOUND" ]; then
+  launch_mcp "$DSH_BIN_FOUND" --profile "${OPL_DSH_CUA_PROFILE:-cua-mcp}"
 fi
 
 echo "[opl-desktop-mcp] Error: No desktop MCP driver found. Install cua-driver (recommended) or set OPL_DESKTOP_MCP_BIN to a custom stdio MCP server. Run 'npm run doctor' for setup steps." >&2

@@ -44,6 +44,7 @@ export interface DaemonPingResult {
   pid: number | null;
   version?: string | null;
   started_at?: string | null;
+  desktop_bridge?: boolean;
   error?: string | null;
 }
 
@@ -201,7 +202,13 @@ export async function requestDaemon(
 ): Promise<DaemonRequestResult | null> {
   const ctx = readDaemonContext(stateRoot);
   if (!ctx) return null;
-  if (payload.action === 'remote_tool') {
+  if (
+    payload.action === 'remote_tool' ||
+    payload.action === 'ping' ||
+    payload.action === 'desktop_rpc' ||
+    payload.action === 'desktop_notify' ||
+    payload.action === 'desktop_close'
+  ) {
     try {
       if (Number.isSafeInteger(ctx.meta.pid) && ctx.meta.pid > 0) process.kill(ctx.meta.pid, 0);
     } catch (err) {
@@ -267,6 +274,7 @@ export async function pingDaemon(options: DaemonRequestOptions = {}): Promise<Da
     pid?: number;
     version?: string;
     started_at?: string;
+    desktop_bridge?: boolean;
   };
   return {
     running: true,
@@ -274,5 +282,6 @@ export async function pingDaemon(options: DaemonRequestOptions = {}): Promise<Da
     pid: pingResult.pid ?? res.daemonPid ?? null,
     version: pingResult.version ?? null,
     started_at: pingResult.started_at ?? null,
+    desktop_bridge: Boolean(pingResult.desktop_bridge),
   };
 }

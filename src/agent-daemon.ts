@@ -3,13 +3,14 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { DesktopBridgeManager } from './desktop-daemon-bridge.ts';
 import { JobManager } from './job-store.ts';
 import { executeRunnerTool } from './runner-core.ts';
 import { executeRemoteComputeTool } from './remote-compute.ts';
 import type { RunnerToolArgs } from './runner-core.ts';
 
 const DAEMON_VERSION = '0.2.4';
-const MAX_RPC_LINE_BYTES = 4 * 1024 * 1024;
+const MAX_RPC_LINE_BYTES = 32 * 1024 * 1024;
 
 export interface DaemonPaths {
   stateRoot: string;
@@ -36,6 +37,9 @@ export interface DaemonRpcRequest {
   action?: string;
   name?: string;
   args?: RunnerToolArgs;
+  session_id?: string;
+  message?: Record<string, unknown>;
+  timeout_ms?: number;
 }
 
 export interface DaemonRpcResponse {
@@ -126,6 +130,7 @@ export async function startAgentDaemon({
 
   const token = ensureToken(paths.tokenPath);
   const jobManager = new JobManager(stateRoot);
+  const desktopBridge = new DesktopBridgeManager();
   const startedAt = new Date().toISOString();
 
   async function handleRpc(req: DaemonRpcRequest): Promise<DaemonRpcResponse> {
@@ -144,9 +149,45 @@ export async function startAgentDaemon({
           pid: process.pid,
           version: DAEMON_VERSION,
           started_at: startedAt,
+          desktop_bridge: true,
+          desktop: desktopBridge.getStatus(),
           codex: jobManager.sharedCodexClient?.getStats?.() ?? null,
         },
       };
+    }
+    if (req.action === 'desktop_rpc') {
+      try {
+        const result = await desktopBridge.sendRpc(
+          String(req.session_id || ''),
+          (req.message || {}) as Record<string, unknown>,
+          typeof req.timeout_ms === 'number' ? req.timeout_ms : undefined,
+        );
+        return { id: req.id ?? null, ok: true, result };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        return { id: req.id ?? null, ok: false, error: message };
+      }
+    }
+    if (req.action === 'desktop_notify') {
+      try {
+        const result = desktopBridge.sendNotification(
+          String(req.session_id || ''),
+          (req.message || {}) as Record<string, unknown>,
+        );
+        return { id: req.id ?? null, ok: true, result };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        return { id: req.id ?? null, ok: false, error: message };
+      }
+    }
+    if (req.action === 'desktop_close') {
+      try {
+        const result = desktopBridge.closeSession(String(req.session_id || ''));
+        return { id: req.id ?? null, ok: true, result };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        return { id: req.id ?? null, ok: false, error: message };
+      }
     }
     if (req.action === 'tool' || req.action === 'remote_tool') {
       try {
@@ -323,6 +364,11 @@ export async function startAgentDaemon({
     if (server) {
       const closingServer = server;
       await new Promise<void>((resolve) => closingServer.close(() => resolve()));
+    }
+    try {
+      await desktopBridge.shutdown();
+    } catch {
+      // ignore
     }
     try {
       await jobManager.shutdown();

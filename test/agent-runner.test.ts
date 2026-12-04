@@ -923,6 +923,8 @@ test('mock backend is hidden from start_agent_job schema unless OPL_BRIDGE_ENABL
   const client = startMcpClient({
     OPL_BRIDGE_STATE_DIR: stateDir,
     OPL_BRIDGE_ENABLE_MOCK: '0',
+    OPL_COMPANION_CONFIG_PATH: path.join(stateDir, 'no-config.json'),
+    OPL_GATEWAY_CONFIG_PATH: path.join(stateDir, 'no-gateway.json'),
   });
   try {
     await client.call('initialize', { protocolVersion: '2024-11-05' });

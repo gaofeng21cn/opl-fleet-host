@@ -274,6 +274,36 @@ if (remoteHandshake.ok && remoteHandshake.serverName === 'opl-remote-compute') {
   process.exitCode = 1;
 }
 if (daemonStatus.running) {
+  const filePing = await pingDaemon({ forceTransport: 'file_ipc', timeoutMs: 2000 });
+  if (filePing.running && filePing.desktop_bridge) {
+    const probeSession = `doctor_desktop_${process.pid}`;
+    const initRpc = await requestDaemon(
+      {
+        action: 'desktop_rpc',
+        session_id: probeSession,
+        message: {
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'opl-doctor', version: '0.2.4' } },
+        },
+        timeout_ms: 4000,
+      },
+      { forceTransport: 'file_ipc', timeoutMs: 5000 },
+    );
+    await requestDaemon(
+      { action: 'desktop_close', session_id: probeSession },
+      { forceTransport: 'file_ipc', timeoutMs: 2000 },
+    ).catch(() => null);
+    const ok = Boolean(initRpc && !initRpc.unavailable && initRpc.response?.ok);
+    console.log(
+      ok
+        ? '   - Desktop Control 文件 IPC : PASS'
+        : `   - Desktop Control 文件 IPC : WARN (${initRpc && !initRpc.unavailable ? initRpc.response?.error : initRpc?.error || 'bridge probe failed'})`,
+    );
+  } else {
+    console.log('   - Desktop Control 文件 IPC : WARN（当前 daemon 未启用桌面桥接，请重启 Gemini Companion 或 daemon）');
+  }
   const remoteRpc = await requestDaemon({ action: 'remote_tool', name: 'list_remote_hosts', args: {} }, {
     forceTransport: 'file_ipc',
     timeoutMs: 2000,
@@ -301,7 +331,7 @@ console.log('   [MCP #1] 桌面与浏览器操控');
 console.log('   - Server Name : Desktop Control');
 console.log('   - Description : Background macOS desktop & CDP browser control (Cua Driver or custom stdio MCP)');
 console.log(`   - Command     : ${recommendedDesktopScript}`);
-console.log('   - Sandbox     : 先用 Default mode（若遇 socket EPERM 再切 Custom Access）\n');
+console.log('   - Sandbox     : Custom Access 放行 /tmp/opl-gemini-companion（经宿主机守护进程文件 IPC 桥接 Cua Driver，无需开网络权限）\n');
 
 console.log('   [MCP #2] 本地编程助手派活');
 console.log('   - Server Name : Agent Runner');
