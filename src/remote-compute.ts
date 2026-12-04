@@ -700,7 +700,10 @@ async function acquireFleetLease(host: Host, opts: {
     '--allow-interactive',
   ];
   const env = { ...commandEnv(), PYTHONDONTWRITEBYTECODE: '1' };
-  const result = await run(executable, cliArgs, 15_000, 65_536, undefined, env);
+  const result = await run(executable, cliArgs, 35_000, 65_536, undefined, env);
+  if (result.timedOut) {
+    throw new Error('获取 Fleet 租约超时，请检查主控与目标节点连通性。');
+  }
   if (result.code === 0) {
     const payload = parseObject(result.stdout.toString());
     const lease = object(payload.lease);
@@ -1144,13 +1147,14 @@ export function remoteToolTimeout(name: string, args: Fields): number {
   const wakeExtra = args.host === 'auto' && args.allow_wake === true
     ? (integer(args.wake_wait_sec, 60, 0, 600, 'wake_wait_sec') + 20) * 1000
     : 0;
-  if (name === 'remote_exec') return (integer(args.timeout_sec, 30, 1, 600, 'timeout_sec') + 15) * 1000 + wakeExtra;
+  const leaseExtra = args.acquire_lease === true ? 35_000 : 0;
+  if (name === 'remote_exec') return (integer(args.timeout_sec, 30, 1, 600, 'timeout_sec') + 15) * 1000 + wakeExtra + leaseExtra;
   if (name === 'remote_repo_run') {
     const mode = args.mode === 'job' ? 'job' : 'sync';
     const base = mode === 'job' ? 105_000 : (integer(args.timeout_sec, 120, 1, 600, 'timeout_sec') + 75) * 1000;
-    return base + wakeExtra;
+    return base + wakeExtra + leaseExtra;
   }
-  if (name === 'remote_job_start') return 40_000 + wakeExtra;
+  if (name === 'remote_job_start') return 40_000 + wakeExtra + leaseExtra;
   if (name === 'remote_host_power' && args.action === 'wake') {
     return (integer(args.wait_sec, 60, 0, 600, 'wait_sec') + 35) * 1000;
   }
