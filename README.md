@@ -188,7 +188,7 @@ export OPL_DESKTOP_MCP_ARGS="-y @playwright/mcp@latest"
 
 在宿主机配置 SSH 别名、信任主机密钥并验证非交互认证。GCP 电源操作继承宿主机 gcloud 登录。远端执行、文件与后台任务使用 Python 3 标准库，shell 命令使用 Bash。Gemini 侧开放文件 IPC 目录即可。需要强制通过宿主机 daemon 的连接可设置 `OPL_DAEMON_MODE=required`。
 
-`allowed_remote_roots` 约束远端文件读写与命令工作目录。进程访问范围由远端 SSH 账号的 OS 权限决定。`remote_compute.command_blacklist` 可追加命令拦截正则。支持先调用 `select_remote_host` 按能力标签（`requires`）、专长（`prefer`）、内存与 GPU 需求自动选出最佳节点（优先复用 `opl-fleet select` 评分，不可用时回退本地注册表评分并合并云主机）；用带 `probe: true` 的 `list_remote_hosts` 分别查看 SSH 与 Tailscale 状态。短命令优先通过 `remote_exec` 传 `argv`。长任务用 `remote_job_start` 派发，再通过 `remote_job_status` 和 `next_offset` 读进度，状态与日志保存在远端 `~/.opl-remote-jobs`（Fleet 节点执行摘要会静默回写至 `opl-fleet` 运行历史供看板展示）。启停前核对费用和影响，重要产物及时保存以应对 Spot 抢占。
+`allowed_remote_roots` 约束远端文件读写与命令工作目录。进程访问范围由远端 SSH 账号的 OS 权限决定。`remote_compute.command_blacklist` 可追加命令拦截正则。支持先调用 `select_remote_host` 按能力标签（`requires`）、专长（`prefer`）、内存与 GPU 需求自动选出最佳节点（优先复用 `opl-fleet select` 评分，不可用时回退本地注册表评分并合并云主机），或在 `remote_exec`、`remote_job_start`、`remote_repo_run` 中直接传 `host: "auto"`（配合 `allow_wake` 与 `acquire_lease`）一键选机、可选加锁与释放；用带 `probe: true` 的 `list_remote_hosts` 分别查看 SSH 与 Tailscale 状态。短命令优先通过 `remote_exec` 传 `argv`；代码切片测试可使用 `remote_repo_run` 在隔离 detached worktree 中拉取指定引用执行并自动清理；长任务用 `remote_job_start` 派发，再通过 `remote_job_status` 和 `next_offset` 读进度，状态与日志保存在远端 `~/.opl-remote-jobs`（Worker 默认自动注入 `~/.local/bin` 等用户态 PATH，且在进入完成/失败终态时一次性补录 `opl-fleet` 运行历史并释放关联租约）。启停前核对费用和影响，重要产物及时保存以应对 Spot 抢占。
 
 ### 5. 环境变量参考
 

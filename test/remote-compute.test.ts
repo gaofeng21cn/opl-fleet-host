@@ -328,8 +328,9 @@ test('standalone MCP uses the daemon registry and executes SSH through file IPC'
   const messages = stdout.trim().split('\n').map((line) => JSON.parse(line));
   assert.deepEqual(messages.find((m) => m.id === 1).result.serverInfo, { name: 'opl-remote-compute', version: '0.2.3' });
   const tools = messages.find((m) => m.id === 2).result.tools as Array<{ name: string; inputSchema: { properties: { host?: { enum: string[] } } } }>;
-  assert.equal(tools.length, 10);
-  assert.deepEqual(tools.find((tool) => tool.name === 'remote_exec')?.inputSchema.properties.host?.enum, [cloudId, fleetId]);
+  assert.equal(tools.length, 11);
+  assert.deepEqual(tools.find((tool) => tool.name === 'remote_exec')?.inputSchema.properties.host?.enum, ['auto', cloudId, fleetId]);
+  assert.deepEqual(tools.find((tool) => tool.name === 'remote_repo_run')?.inputSchema.properties.host?.enum, ['auto', cloudId, fleetId]);
   const result = messages.find((m) => m.id === 3).result;
   assert.equal(result.isError, undefined, JSON.stringify(result));
   assert.equal(JSON.parse(result.content[0].text).stdout, 'file-ipc');
@@ -405,4 +406,222 @@ test('select_remote_host ranks via opl-fleet and falls back cleanly while record
   assert.ok(!calls.includes('topsecret'));
   assert.ok(!calls.includes('anothersecret'));
   assert.ok(fs.existsSync(path.join(remote, '.opl-remote-jobs')));
+});
+
+test('resolves userspace PATH, records terminal job history once, coordinates leases, routes host=auto and runs repo worktree slices', async (t) => {
+  const { bin, log, remote, work } = fixture(t);
+  let lanOnline = true;
+  mockLan(t, () => lanOnline);
+
+  // 1. Userspace ~/.local/bin PATH enrichment works for argv in remote_exec and remote_job_start
+  const localBin = path.join(remote, '.local', 'bin');
+  fs.mkdirSync(localBin, { recursive: true });
+  fs.writeFileSync(path.join(localBin, 'opl-smoke-uv'), '#!/bin/sh\necho uv-smoke-9.9\n', { mode: 0o700 });
+  const uvRes = await remoteCall<{ exit_code: number; stdout: string }>('remote_exec', {
+    host: fleetId,
+    argv: ['opl-smoke-uv'],
+  });
+  assert.equal(uvRes.exit_code, 0);
+  assert.equal(uvRes.stdout.trim(), 'uv-smoke-9.9');
+
+  // 2. Smart opl-fleet mock supporting select, lease acquire/release, and run-record
+  const leaseStateFile = path.join(path.dirname(log), 'active-lease.json');
+  fs.writeFileSync(bin + '/opl-fleet', [
+    '#!/usr/bin/env python3',
+    'import json, os, sys',
+    'args = sys.argv[1:]',
+    'with open(os.environ["OPL_TEST_REMOTE_LOG"], "a") as out:',
+    '    out.write("opl-fleet " + " ".join(args) + "\\n")',
+    'state_file = ' + JSON.stringify(leaseStateFile),
+    'if "select" in args:',
+    '    print(json.dumps({"nodes": [{"node_id": "workstation", "selection_status": "online_drifted", "score": 760, "network_tier": "lan", "site": "home"}]}))',
+    'elif "lease" in args and "acquire" in args:',
+    '    if os.path.exists(state_file):',
+    '        sys.stderr.write("FleetError: node already has an active lease\\n")',
+    '        sys.exit(1)',
+    '    node = args[args.index("acquire") + 1]',
+    '    owner = args[args.index("--owner-task") + 1]',
+    '    lease = {"node_id": node, "lease_id": "lease-uuid-123", "generation": 1, "nonce": "0"*32, "owner_task": owner}',
+    '    with open(state_file, "w") as f: json.dump(lease, f)',
+    '    print(json.dumps({"lease": lease}))',
+    'elif "lease" in args and "release" in args:',
+    '    if os.path.exists(state_file): os.remove(state_file)',
+    '    print("{}")',
+    'elif "run-record" in args:',
+    '    print("{}")',
+  ].join('\n'), { mode: 0o700 });
+
+  // 3. host="auto" with acquire_lease acquires and releases lease and detects ~/.local/bin
+  const autoRes = await remoteCall<{
+    host_id: string;
+    stdout: string;
+    lease_id?: string;
+    lease_released?: boolean;
+    selection?: { selected_by: string; woken: boolean };
+  }>('remote_exec', {
+    host: 'auto',
+    requires: ['linux'],
+    prefer: ['gpu'],
+    argv: ['opl-smoke-uv'],
+    acquire_lease: true,
+  });
+  assert.equal(autoRes.host_id, fleetId);
+  assert.equal(autoRes.stdout.trim(), 'uv-smoke-9.9');
+  assert.equal(autoRes.lease_id, 'lease-uuid-123');
+  assert.equal(autoRes.lease_released, true);
+  assert.equal(autoRes.selection?.selected_by, 'opl_fleet');
+  assert.equal(autoRes.selection?.woken, false);
+  assert.equal(fs.existsSync(leaseStateFile), false);
+
+  // 4. Async job terminal-state sync fires ONCE and auto-releases held lease without leaking nonce
+  const jobStart = await remoteCall<{ job_id: string; host_id: string; lease_id?: string; nonce?: string }>('remote_job_start', {
+    host: 'auto',
+    prefer: ['gpu'],
+    command: 'opl-smoke-uv',
+    acquire_lease: true,
+    lease_ttl_sec: 120,
+  });
+  assert.equal(jobStart.host_id, fleetId);
+  assert.equal(jobStart.lease_id, 'lease-uuid-123');
+  assert.equal(jobStart.nonce, undefined);
+  assert.equal(fs.existsSync(leaseStateFile), true);
+
+  // Concurrent second acquire_lease fails closed while job holds lease
+  await assert.rejects(
+    remoteCall('remote_exec', { host: fleetId, argv: ['true'], acquire_lease: true }),
+    /活动租约/,
+  );
+
+  // Wait for job completion and poll status twice
+  let jobStatus: { status: string; exit_code: number | null; output: string; lease_released?: boolean };
+  const deadline = Date.now() + 5000;
+  do {
+    await delay(60);
+    jobStatus = await remoteCall('remote_job_status', { host: fleetId, job_id: jobStart.job_id });
+  } while (jobStatus.status === 'running' && Date.now() < deadline);
+  assert.equal(jobStatus.status, 'completed');
+  assert.equal(jobStatus.exit_code, 0);
+  assert.equal(jobStatus.output.trim(), 'uv-smoke-9.9');
+  assert.equal(jobStatus.lease_released, true);
+  assert.equal(fs.existsSync(leaseStateFile), false);
+
+  const callsBeforeSecondPoll = fs.readFileSync(log, 'utf8');
+  const terminalRecordsBefore = (callsBeforeSecondPoll.match(/run-record .* --status completed/g) || []).length;
+  const secondPoll = await remoteCall<{ status: string; lease_released?: boolean }>('remote_job_status', {
+    host: fleetId, job_id: jobStart.job_id,
+  });
+  assert.equal(secondPoll.status, 'completed');
+  assert.equal(secondPoll.lease_released, undefined);
+  const callsAfterSecondPoll = fs.readFileSync(log, 'utf8');
+  const terminalRecordsAfter = (callsAfterSecondPoll.match(/run-record .* --status completed/g) || []).length;
+  assert.equal(terminalRecordsAfter, terminalRecordsBefore);
+
+  // 5. remote_job_kill releases lease and records failed terminal history
+  const killJob = await remoteCall<{ job_id: string; lease_id?: string }>('remote_job_start', {
+    host: fleetId,
+    command: 'sleep 25 & wait',
+    acquire_lease: true,
+  });
+  const killed = await remoteCall<{ status: string; lease_released?: boolean }>('remote_job_kill', {
+    host: fleetId, job_id: killJob.job_id,
+  });
+  assert.equal(killed.status, 'failed');
+  assert.equal(killed.lease_released, true);
+  assert.equal(fs.existsSync(leaseStateFile), false);
+
+  // 6. host="auto" with offline node and allow_wake=true wakes and executes
+  lanOnline = false;
+  fs.writeFileSync(path.join(bin, 'ssh'), [
+    '#!/bin/sh',
+    'set -eu',
+    '[ "$1" = "-o" ] && [ "$2" = "BatchMode=yes" ] && [ "$4" = "ConnectTimeout=8" ] || exit 97',
+    'if [ "$9" = "true" ]; then',
+    '  grep -q "^fleet wake workstation$" "$OPL_TEST_REMOTE_LOG" || exit 255',
+    'fi',
+    'printf "ssh %s\\n" "$8" >> "$OPL_TEST_REMOTE_LOG"',
+    'cd "$OPL_TEST_REMOTE_HOME"',
+    'exec /usr/bin/env HOME="$OPL_TEST_REMOTE_HOME" /bin/sh -c "$9"',
+  ].join('\n'), { mode: 0o700 });
+  const wokenExec = await remoteCall<{ host_id: string; stdout: string; selection?: { woken: boolean } }>('remote_exec', {
+    host: 'auto',
+    prefer: ['gpu'],
+    include_cloud: false,
+    allow_wake: true,
+    wake_wait_sec: 5,
+    argv: ['printf', '%s', 'woke-up'],
+  });
+  assert.equal(wokenExec.host_id, fleetId);
+  assert.equal(wokenExec.stdout, 'woke-up');
+  assert.equal(wokenExec.selection?.woken, true);
+
+  // 7. remote_repo_run runs in isolated detached worktree (sync cleans up; job keeps worktree)
+  const demoRepo = path.join(work, 'demo-repo');
+  const gitInit = spawn('git', ['init', '-b', 'main', demoRepo], { stdio: 'ignore' });
+  await once(gitInit, 'close');
+  fs.writeFileSync(path.join(demoRepo, 'README.md'), 'hello-worktree\n');
+  for (const args of [
+    ['-C', demoRepo, 'config', 'user.name', 'Test'],
+    ['-C', demoRepo, 'config', 'user.email', 'test@example.com'],
+    ['-C', demoRepo, 'add', 'README.md'],
+    ['-C', demoRepo, 'commit', '-m', 'init'],
+  ]) {
+    const p = spawn('git', args, { stdio: 'ignore' });
+    const [rc] = await once(p, 'close');
+    assert.equal(rc, 0);
+  }
+  // Dirty file in base repo must NOT affect isolated worktree execution
+  fs.writeFileSync(path.join(demoRepo, 'DIRTY.txt'), 'uncommitted');
+
+  const repoSync = await remoteCall<{
+    host_id: string;
+    commit: string;
+    worktree_path: string;
+    worktree_cleaned: boolean;
+    exit_code: number;
+    stdout: string;
+    lease_released?: boolean;
+  }>('remote_repo_run', {
+    host: fleetId,
+    repo_name: 'demo-repo',
+    git_ref: 'main',
+    mode: 'sync',
+    acquire_lease: true,
+    command: 'cat README.md; test ! -e DIRTY.txt && echo clean-slice',
+  });
+  assert.equal(repoSync.host_id, fleetId);
+  assert.match(repoSync.commit, /^[0-9a-f]{40}$/);
+  assert.equal(repoSync.exit_code, 0);
+  assert.match(repoSync.stdout, /hello-worktree/);
+  assert.match(repoSync.stdout, /clean-slice/);
+  assert.equal(repoSync.worktree_cleaned, true);
+  assert.equal(fs.existsSync(repoSync.worktree_path), false);
+  assert.equal(repoSync.lease_released, true);
+
+  const repoJob = await remoteCall<{
+    job_id: string;
+    commit: string;
+    worktree_path: string;
+    worktree_cleaned: boolean;
+  }>('remote_repo_run', {
+    host: fleetId,
+    repo_name: 'demo-repo',
+    mode: 'job',
+    command: 'opl-smoke-uv',
+  });
+  assert.match(repoJob.commit, /^[0-9a-f]{40}$/);
+  assert.equal(repoJob.worktree_cleaned, false);
+  assert.equal(fs.existsSync(repoJob.worktree_path), true);
+  let repoJobStatus: { status: string; output: string };
+  const repoDeadline = Date.now() + 5000;
+  do {
+    await delay(60);
+    repoJobStatus = await remoteCall('remote_job_status', { host: fleetId, job_id: repoJob.job_id });
+  } while (repoJobStatus.status === 'running' && Date.now() < repoDeadline);
+  assert.equal(repoJobStatus.status, 'completed');
+  assert.equal(repoJobStatus.output.trim(), 'uv-smoke-9.9');
+
+  await assert.rejects(
+    remoteCall('remote_repo_run', { host: fleetId, repo_name: '../escape', argv: ['true'] }),
+    /repo_name/,
+  );
 });

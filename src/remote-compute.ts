@@ -25,6 +25,21 @@ interface Host {
   roots?: string[];
 }
 
+interface LeaseHandle {
+  node_id: string;
+  lease_id: string;
+  generation: number;
+  nonce: string;
+  owner_task: string;
+}
+
+interface HostSelectionInfo {
+  selected_by: 'opl_fleet' | 'registry_fallback';
+  score: number;
+  selection_status: string;
+  woken: boolean;
+}
+
 const HOST_ID = /^[a-z0-9][a-z0-9._-]{0,62}$/i;
 const SSH_ALIAS = /^[a-z0-9][a-z0-9._-]{0,119}$/i;
 const MAX_OUTPUT = 262_144;
@@ -277,9 +292,8 @@ export async function executeRemoteComputeTool(name: string, rawArgs: unknown = 
   if (name === 'select_remote_host') {
     return selectRemoteHost(hosts, args);
   }
-  const id = string(args.host);
-  const host = id && HOST_ID.test(id) && !isIP(id) ? hosts.get(id) : undefined;
-  if (!host) throw new Error('host 必须是已批准且启用的 host_id。');
+  const allowAuto = name === 'remote_exec' || name === 'remote_job_start' || name === 'remote_repo_run';
+  const { host, selection } = await resolveTargetHost(hosts, args, allowAuto);
   if (name === 'remote_host_power') return hostPower(host, args);
 
   const cwd = optionalString(args.cwd, 'cwd');
@@ -287,45 +301,78 @@ export async function executeRemoteComputeTool(name: string, rawArgs: unknown = 
     const argv = commandArguments(args, blacklist, true);
     const timeout = integer(args.timeout_sec, 30, 1, 600, 'timeout_sec');
     const limit = integer(args.max_output_bytes, 32768, 1, MAX_OUTPUT, 'max_output_bytes');
+    const summary = redactRouteText(host, summarizeCommand(args));
+    const leaseSetup = await maybeAcquireLease(host, args, Math.max(300, timeout + 120), 'rc-exec');
+    let leaseReleased: boolean | undefined;
     const startedAt = new Date().toISOString();
-    const { result, channel } = await runWorker(host, 'exec', { argv, cwd, timeout }, timeout * 1000 + 500, limit);
-    const finishedAt = new Date().toISOString();
-    const timedOut = result.timedOut || result.code === 124;
-    await recordFleetRunHistory(host, {
-      runId: 'rc-exec-' + randomBytes(6).toString('hex'),
-      status: timedOut ? 'timed_out' : result.code === 0 ? 'completed' : 'failed',
-      summary: summarizeCommand(args),
-      cwd,
-      exitCode: result.code,
-      timedOut,
-      startedAt,
-      finishedAt,
-    });
-    return {
-      host_id: host.id, channel, exit_code: result.code,
-      timed_out: timedOut,
-      stdout: redactRouteText(host, textOutput(result.stdout, result.stdoutTruncated)),
-      stderr: result.code === 255 ? transportDiagnostic(host, result.stderr)
-        : redactRouteText(host, textOutput(result.stderr, result.stderrTruncated)),
-      stdout_truncated: result.stdoutTruncated, stderr_truncated: result.stderrTruncated,
-    };
+    try {
+      const { result, channel } = await runWorker(host, 'exec', { argv, cwd, timeout }, timeout * 1000 + 500, limit);
+      const finishedAt = new Date().toISOString();
+      const timedOut = result.timedOut || result.code === 124;
+      await recordFleetRunHistory(host, {
+        runId: 'rc-exec-' + randomBytes(6).toString('hex'),
+        status: timedOut ? 'timed_out' : result.code === 0 ? 'completed' : 'failed',
+        summary,
+        cwd,
+        exitCode: result.code,
+        timedOut,
+        startedAt,
+        finishedAt,
+      });
+      return {
+        host_id: host.id, channel, exit_code: result.code,
+        timed_out: timedOut,
+        stdout: redactRouteText(host, textOutput(result.stdout, result.stdoutTruncated)),
+        stderr: result.code === 255 ? transportDiagnostic(host, result.stderr)
+          : redactRouteText(host, textOutput(result.stderr, result.stderrTruncated)),
+        stdout_truncated: result.stdoutTruncated, stderr_truncated: result.stderrTruncated,
+        ...(selection ? { selection } : {}),
+        ...(leaseSetup.lease ? { lease_id: leaseSetup.lease.lease_id } : {}),
+        ...(leaseSetup.skippedReason ? { lease_skipped_reason: leaseSetup.skippedReason } : {}),
+        ...(leaseSetup.lease ? { lease_released: leaseReleased = await releaseFleetLease(leaseSetup.lease) } : {}),
+      };
+    } finally {
+      if (leaseSetup.lease && leaseReleased === undefined) {
+        await releaseFleetLease(leaseSetup.lease);
+      }
+    }
   }
   if (name === 'remote_job_start') {
     const argv = commandArguments(args, blacklist, false);
     const id = Date.now() + '-' + randomBytes(8).toString('hex');
     const startedAt = new Date().toISOString();
-    const response = await workerJson(host, 'start', { id, argv, cwd });
+    const summary = redactRouteText(host, summarizeCommand(args));
+    const leaseSetup = await maybeAcquireLease(host, args, 3600, 'rc-job-' + id);
+    let response: Fields;
+    try {
+      response = await workerJson(host, 'start', {
+        id, argv, cwd, started_at: startedAt, summary,
+        ...(leaseSetup.lease ? { lease: leaseSetup.lease } : {}),
+      });
+    } catch (err) {
+      if (leaseSetup.lease) await releaseFleetLease(leaseSetup.lease);
+      throw err;
+    }
     await recordFleetRunHistory(host, {
       runId: 'rc-job-' + id,
       status: 'started',
-      summary: summarizeCommand(args),
+      summary,
       cwd,
       exitCode: null,
       timedOut: false,
       startedAt,
       finishedAt: startedAt,
     });
-    return response;
+    return {
+      ...response,
+      host_id: host.id,
+      ...(selection ? { selection } : {}),
+      ...(leaseSetup.lease ? { lease_id: leaseSetup.lease.lease_id } : {}),
+      ...(leaseSetup.skippedReason ? { lease_skipped_reason: leaseSetup.skippedReason } : {}),
+    };
+  }
+  if (name === 'remote_repo_run') {
+    return executeRepoRun(host, args, blacklist, selection);
   }
   if (name === 'remote_job_list') {
     return workerJson(host, 'list', { limit: integer(args.limit, 20, 1, 100, 'limit') });
@@ -333,10 +380,14 @@ export async function executeRemoteComputeTool(name: string, rawArgs: unknown = 
   if (name === 'remote_job_status' || name === 'remote_job_kill') {
     const id = string(args.job_id);
     if (!id || !/^[0-9]{13}-[0-9a-f]{16}$/.test(id)) throw new Error('job_id 格式无效。');
-    if (name === 'remote_job_kill') return workerJson(host, 'kill', { id });
-    const tail = integer(args.tail_bytes, 16384, 1, MAX_OUTPUT, 'tail_bytes');
-    const offset = args.offset === undefined ? undefined : integer(args.offset, 0, 0, Number.MAX_SAFE_INTEGER, 'offset');
-    return workerJson(host, 'status', { id, tail, offset });
+    const rawResponse = name === 'remote_job_kill'
+      ? await workerJson(host, 'kill', { id })
+      : await workerJson(host, 'status', {
+          id,
+          tail: integer(args.tail_bytes, 16384, 1, MAX_OUTPUT, 'tail_bytes'),
+          offset: args.offset === undefined ? undefined : integer(args.offset, 0, 0, Number.MAX_SAFE_INTEGER, 'offset'),
+        });
+    return finalizeJobTerminalResponse(host, id, rawResponse);
   }
   if (name === 'remote_read_file') {
     const file = requiredString(args.path, 'path');
@@ -457,7 +508,7 @@ async function runWorker(host: Host, action: string, fields: Fields, timeoutMs: 
   if (!route.alias) throw new Error('该主机没有可用的 SSH 路由。');
   const options = JSON.stringify({ ...fields, roots: host.roots });
   const script = ['python3', '-c', quote(REMOTE_WORKER), quote(action), quote(options)];
-  if (action === 'start') script.push(quote(REMOTE_WORKER));
+  if (action === 'start' || (action === 'repo_run' && fields.mode === 'job')) script.push(quote(REMOTE_WORKER));
   const command = script.join(' ');
   if (Buffer.byteLength(command) > 120_000) throw new Error('编码后的远端参数过长。');
   const result = await ssh(route.alias, command, timeoutMs, limit, input);
@@ -483,14 +534,18 @@ function checkWorkerResult(host: Host, result: ProcessResult): void {
   }
 }
 
-async function workerJson(host: Host, action: string, fields: Fields) {
+async function workerJson(host: Host, action: string, fields: Fields, timeoutMs = 30_000) {
   // JSON escapes can take up to six bytes per log byte, for each of two streams.
-  const limit = action === 'status' ? Number(fields.tail) * 12 + 4096 : 32_768;
-  const { result } = await runWorker(host, action, fields, 30_000, limit);
+  const limit = action === 'status'
+    ? Number(fields.tail) * 12 + 4096
+    : action === 'repo_run' && fields.mode === 'sync'
+      ? Number(fields.max_output_bytes || 32768) * 12 + 8192
+      : 32_768;
+  const { result } = await runWorker(host, action, fields, timeoutMs, limit);
   checkWorkerResult(host, result);
   const value = parseObject(result.stdout.toString());
   if (result.stdoutTruncated || !Object.keys(value).length) throw new Error('远端任务响应无效。');
-  for (const field of ['output', 'stderr']) {
+  for (const field of ['output', 'stdout', 'stderr']) {
     if (typeof value[field] === 'string') value[field] = redactRouteText(host, value[field]);
   }
   return value;
@@ -617,6 +672,308 @@ function cloudMatchesRequirements(host: Host, requires: string[], gpuApi: string
   return true;
 }
 
+function fleetBaseArgs(): string[] {
+  const args: string[] = [];
+  const { pointer } = fleetPaths();
+  const instancePath = string(readObject(pointer).path);
+  if (instancePath) args.push('--instance', expandHome(instancePath));
+  return args;
+}
+
+async function acquireFleetLease(host: Host, opts: {
+  ownerTask: string;
+  ownerRun: string;
+  ttlSec: number;
+}): Promise<LeaseHandle> {
+  const executable = fleetExecutable();
+  if (!executable) throw new Error('宿主机未安装 opl-fleet，无法申请租约。');
+  const cliArgs = [
+    ...fleetBaseArgs(),
+    'lease', 'acquire', host.id,
+    '--owner-task', opts.ownerTask,
+    '--owner-thread', opts.ownerTask,
+    '--owner-run', opts.ownerRun,
+    '--workload-class', 'job',
+    '--priority', '300',
+    '--ttl-seconds', String(opts.ttlSec),
+    '--allow-drifted',
+    '--allow-interactive',
+  ];
+  const env = { ...commandEnv(), PYTHONDONTWRITEBYTECODE: '1' };
+  const result = await run(executable, cliArgs, 15_000, 65_536, undefined, env);
+  if (result.code === 0) {
+    const payload = parseObject(result.stdout.toString());
+    const lease = object(payload.lease);
+    const leaseId = string(lease.lease_id);
+    const nonce = string(lease.nonce);
+    const ownerTask = string(lease.owner_task);
+    const generation = typeof lease.generation === 'number' && Number.isSafeInteger(lease.generation)
+      ? lease.generation : undefined;
+    if (leaseId && nonce && ownerTask && generation !== undefined) {
+      return { node_id: host.id, lease_id: leaseId, generation, nonce, owner_task: ownerTask };
+    }
+  }
+  const detail = redactRouteText(host, (result.stderr.toString() + '\n' + result.stdout.toString()).trim());
+  if (/active lease/i.test(detail)) {
+    throw new Error('目标主机存在活动租约，拒绝并发占用。');
+  }
+  if (/lease admission rejected/i.test(detail)) {
+    throw new Error('Fleet 租约准入未通过：' + detail);
+  }
+  throw new Error(detail ? '获取 Fleet 租约失败：' + detail : '获取 Fleet 租约失败。');
+}
+
+async function maybeAcquireLease(
+  host: Host,
+  args: Fields,
+  defaultTtlSec: number,
+  prefix: string,
+): Promise<{ lease?: LeaseHandle; skippedReason?: string }> {
+  if (args.acquire_lease !== undefined && typeof args.acquire_lease !== 'boolean') {
+    throw new Error('acquire_lease 必须是布尔值。');
+  }
+  const ttl = integer(args.lease_ttl_sec, Math.max(60, Math.min(86_400, defaultTtlSec)), 60, 86_400, 'lease_ttl_sec');
+  if (args.acquire_lease !== true) return {};
+  if (host.source === 'companion_config') return { skippedReason: 'non_fleet_host' };
+  const ownerTask = `${prefix}-${randomBytes(4).toString('hex')}`;
+  const lease = await acquireFleetLease(host, { ownerTask, ownerRun: ownerTask, ttlSec: ttl });
+  return { lease };
+}
+
+async function releaseFleetLease(lease: LeaseHandle): Promise<boolean> {
+  const executable = fleetExecutable();
+  if (!executable) return false;
+  const cliArgs = [
+    ...fleetBaseArgs(),
+    'lease', 'release', lease.node_id,
+    '--lease-id', lease.lease_id,
+    '--generation', String(lease.generation),
+    '--nonce', lease.nonce,
+    '--owner-task', lease.owner_task,
+  ];
+  const env = { ...commandEnv(), PYTHONDONTWRITEBYTECODE: '1' };
+  const result = await run(executable, cliArgs, 8_000, 16_384, undefined, env).catch(() => null);
+  return result?.code === 0;
+}
+
+function parseLeaseHandle(raw: unknown): LeaseHandle | undefined {
+  const obj = object(raw);
+  const nodeId = string(obj.node_id);
+  const leaseId = string(obj.lease_id);
+  const nonce = string(obj.nonce);
+  const ownerTask = string(obj.owner_task);
+  const generation = typeof obj.generation === 'number' && Number.isSafeInteger(obj.generation)
+    ? obj.generation : undefined;
+  if (!nodeId || !leaseId || !nonce || !ownerTask || generation === undefined) return undefined;
+  return { node_id: nodeId, lease_id: leaseId, generation, nonce, owner_task: ownerTask };
+}
+
+async function finalizeJobTerminalResponse(host: Host, id: string, rawResponse: Fields): Promise<Fields> {
+  const response: Fields = { ...rawResponse, host_id: host.id };
+  const hasTerminal = Object.hasOwn(response, '_terminal_event');
+  const terminalEvent = object(response._terminal_event);
+  delete response._terminal_event;
+  if (!hasTerminal || response.status === 'running') {
+    return response;
+  }
+  const finishedAt = string(terminalEvent.finished_at) ?? new Date().toISOString();
+  const startedAt = string(terminalEvent.started_at) ?? finishedAt;
+  const summary = string(terminalEvent.summary) ?? `remote-job ${id}`;
+  const cwd = string(terminalEvent.cwd);
+  const exitCode = typeof response.exit_code === 'number' && Number.isInteger(response.exit_code)
+    ? response.exit_code : null;
+  await recordFleetRunHistory(host, {
+    runId: 'rc-job-' + id,
+    status: response.status === 'completed' ? 'completed' : 'failed',
+    summary,
+    cwd,
+    exitCode,
+    timedOut: false,
+    startedAt,
+    finishedAt,
+  });
+  const lease = parseLeaseHandle(terminalEvent.lease);
+  if (lease) {
+    response.lease_released = await releaseFleetLease(lease);
+  }
+  return response;
+}
+
+async function resolveTargetHost(
+  hosts: Map<string, Host>,
+  args: Fields,
+  allowAuto: boolean,
+): Promise<{ host: Host; selection?: HostSelectionInfo }> {
+  const id = string(args.host);
+  if (allowAuto && id === 'auto') {
+    if (args.allow_wake !== undefined && typeof args.allow_wake !== 'boolean') {
+      throw new Error('allow_wake 必须是布尔值。');
+    }
+    const allowWake = args.allow_wake === true;
+    const wakeWaitSec = integer(args.wake_wait_sec, 60, 0, 600, 'wake_wait_sec');
+    const ranked = await selectRemoteHost(hosts, {
+      ...args,
+      include_wakeable: allowWake || args.include_wakeable === true,
+    });
+    if (!ranked.candidates.length) {
+      throw new Error('没有符合筛选条件的可选远端主机。');
+    }
+    for (const candidate of ranked.candidates) {
+      const host = hosts.get(candidate.host_id);
+      if (!host) continue;
+      const probe = await probeSsh(host, 4000);
+      if (probe.online) {
+        return {
+          host,
+          selection: {
+            selected_by: ranked.source,
+            score: candidate.score,
+            selection_status: string(candidate.selection_status) ?? 'online',
+            woken: false,
+          },
+        };
+      }
+    }
+    if (allowWake) {
+      for (const candidate of ranked.candidates) {
+        const host = hosts.get(candidate.host_id);
+        if (!host || !['wol', 'gcp_instance'].includes(host.powerKind)) continue;
+        try {
+          const woken = await hostPower(host, { action: 'wake', wait_sec: wakeWaitSec });
+          const wokenOnline = ('online' in woken && woken.online === true)
+            || (wakeWaitSec === 0 && (await probeSsh(host, 4000)).online);
+          if (wokenOnline) {
+            return {
+              host,
+              selection: {
+                selected_by: ranked.source,
+                score: candidate.score,
+                selection_status: string(candidate.selection_status) ?? 'wakeable',
+                woken: true,
+              },
+            };
+          }
+        } catch {
+          // Try next wakeable candidate.
+        }
+      }
+      throw new Error('自动选机未能唤醒在线的远端主机。');
+    }
+    throw new Error('所有候选远端主机当前离线（如需自动唤醒可传 allow_wake: true）。');
+  }
+  const host = id && HOST_ID.test(id) && !isIP(id) ? hosts.get(id) : undefined;
+  if (!host) throw new Error('host 必须是已批准且启用的 host_id。');
+  return { host };
+}
+
+async function executeRepoRun(
+  host: Host,
+  args: Fields,
+  blacklist: unknown,
+  selection?: HostSelectionInfo,
+): Promise<Fields> {
+  const repoName = requiredString(args.repo_name, 'repo_name');
+  if (!/^[A-Za-z0-9][A-Za-z0-9._\/-]{0,120}$/.test(repoName) || repoName.includes('..') || repoName.includes('//') || repoName.endsWith('/')) {
+    throw new Error('repo_name 格式无效。');
+  }
+  const gitRef = optionalString(args.git_ref, 'git_ref');
+  if (gitRef !== undefined && (!/^(?!-)[A-Za-z0-9._\/@^~-]{1,120}$/.test(gitRef) || gitRef.includes('..') || /\s/.test(gitRef))) {
+    throw new Error('git_ref 格式无效。');
+  }
+  const remoteUrl = optionalString(args.remote_url, 'remote_url');
+  if (remoteUrl !== undefined && !/^(?:https:\/\/|ssh:\/\/|git@[A-Za-z0-9._-]+:)[^\s\0]+$/.test(remoteUrl)) {
+    throw new Error('remote_url 格式无效。');
+  }
+  const mode = optionalString(args.mode, 'mode') ?? 'sync';
+  if (mode !== 'sync' && mode !== 'job') {
+    throw new Error('mode 必须是 sync 或 job。');
+  }
+  if (args.keep_worktree !== undefined && typeof args.keep_worktree !== 'boolean') {
+    throw new Error('keep_worktree 必须是布尔值。');
+  }
+  const keepWorktree = args.keep_worktree === true;
+  const workspaceRoot = optionalString(args.cwd, 'cwd');
+  const argv = commandArguments(args, blacklist, true);
+  const timeout = integer(args.timeout_sec, 120, 1, 600, 'timeout_sec');
+  const limit = integer(args.max_output_bytes, 32768, 1, MAX_OUTPUT, 'max_output_bytes');
+  const summary = redactRouteText(host, `${repoName}: ${summarizeCommand(args)}`);
+  const startedAt = new Date().toISOString();
+  const jobId = Date.now() + '-' + randomBytes(8).toString('hex');
+  const defaultTtl = mode === 'job' ? 3600 : Math.max(300, timeout + 180);
+  const leaseSetup = await maybeAcquireLease(host, args, defaultTtl, mode === 'job' ? 'rc-repo-job-' + jobId : 'rc-repo');
+  const workerTimeout = mode === 'job' ? 90_000 : (timeout + 60) * 1000;
+  let leaseReleased: boolean | undefined;
+
+  try {
+    const response = await workerJson(host, 'repo_run', {
+      repo_name: repoName,
+      git_ref: gitRef,
+      remote_url: remoteUrl,
+      workspace_root: workspaceRoot,
+      mode,
+      keep_worktree: keepWorktree,
+      id: jobId,
+      argv,
+      timeout,
+      max_output_bytes: limit,
+      started_at: startedAt,
+      summary,
+      ...(mode === 'job' && leaseSetup.lease ? { lease: leaseSetup.lease } : {}),
+    }, workerTimeout);
+    const finishedAt = new Date().toISOString();
+    if (mode === 'job') {
+      await recordFleetRunHistory(host, {
+        runId: 'rc-job-' + jobId,
+        status: 'started',
+        summary,
+        cwd: repoName,
+        exitCode: null,
+        timedOut: false,
+        startedAt,
+        finishedAt: startedAt,
+      });
+      return {
+        ...response,
+        host_id: host.id,
+        repo_name: repoName,
+        mode,
+        ...(selection ? { selection } : {}),
+        ...(leaseSetup.lease ? { lease_id: leaseSetup.lease.lease_id } : {}),
+        ...(leaseSetup.skippedReason ? { lease_skipped_reason: leaseSetup.skippedReason } : {}),
+      };
+    }
+    const timedOut = response.timed_out === true || response.exit_code === 124;
+    const exitCode = typeof response.exit_code === 'number' ? response.exit_code : null;
+    await recordFleetRunHistory(host, {
+      runId: 'rc-repo-' + randomBytes(6).toString('hex'),
+      status: timedOut ? 'timed_out' : exitCode === 0 ? 'completed' : 'failed',
+      summary,
+      cwd: repoName,
+      exitCode,
+      timedOut,
+      startedAt,
+      finishedAt,
+    });
+    if (leaseSetup.lease) {
+      leaseReleased = await releaseFleetLease(leaseSetup.lease);
+    }
+    return {
+      ...response,
+      host_id: host.id,
+      repo_name: repoName,
+      mode,
+      ...(selection ? { selection } : {}),
+      ...(leaseSetup.lease ? { lease_id: leaseSetup.lease.lease_id, lease_released: leaseReleased } : {}),
+      ...(leaseSetup.skippedReason ? { lease_skipped_reason: leaseSetup.skippedReason } : {}),
+    };
+  } catch (err) {
+    if (leaseSetup.lease) {
+      await releaseFleetLease(leaseSetup.lease);
+    }
+    throw err;
+  }
+}
+
 async function selectRemoteHost(hosts: Map<string, Host>, args: Fields) {
   const requires = stringList(args.requires, 'requires');
   const prefer = stringList(args.prefer, 'prefer');
@@ -694,7 +1051,7 @@ async function selectRemoteHost(hosts: Map<string, Host>, args: Fields) {
   candidates.sort((a, b) => (b.score - a.score) || a.host_id.localeCompare(b.host_id));
   return {
     recommended_host_id: candidates[0]?.host_id ?? null,
-    source: usedFleet ? 'opl_fleet' : 'registry_fallback',
+    source: usedFleet ? ('opl_fleet' as const) : ('registry_fallback' as const),
     candidates,
   };
 }
@@ -784,7 +1141,16 @@ async function hostPower(host: Host, args: Fields) {
 }
 
 export function remoteToolTimeout(name: string, args: Fields): number {
-  if (name === 'remote_exec') return (integer(args.timeout_sec, 30, 1, 600, 'timeout_sec') + 15) * 1000;
+  const wakeExtra = args.host === 'auto' && args.allow_wake === true
+    ? (integer(args.wake_wait_sec, 60, 0, 600, 'wake_wait_sec') + 20) * 1000
+    : 0;
+  if (name === 'remote_exec') return (integer(args.timeout_sec, 30, 1, 600, 'timeout_sec') + 15) * 1000 + wakeExtra;
+  if (name === 'remote_repo_run') {
+    const mode = args.mode === 'job' ? 'job' : 'sync';
+    const base = mode === 'job' ? 105_000 : (integer(args.timeout_sec, 120, 1, 600, 'timeout_sec') + 75) * 1000;
+    return base + wakeExtra;
+  }
+  if (name === 'remote_job_start') return 40_000 + wakeExtra;
   if (name === 'remote_host_power' && args.action === 'wake') {
     return (integer(args.wait_sec, 60, 0, 600, 'wait_sec') + 35) * 1000;
   }
@@ -798,16 +1164,41 @@ export function remoteTools(hostIds: string[]) {
     description: hostIds.length ? '已批准且启用的 host_id。'
       : '已批准且启用的 host_id。请检查宿主 daemon、opl-fleet 注册表或 config.json 的 remote_hosts。',
   };
+  const autoHost = {
+    type: 'string', pattern: HOST_ID.source,
+    ...(hostIds.length ? { enum: ['auto', ...hostIds] } : {}),
+    description: '已批准且启用的 host_id，或传 "auto" 自动筛选最佳可用主机（支持下方的筛选参数、allow_wake 与 acquire_lease）。',
+  };
   const text = { type: 'string' };
   const bool = { type: 'boolean' };
   const numeric = (minimum: number, maximum: number, fallback?: number) => ({
     type: 'integer', minimum, maximum, ...(fallback === undefined ? {} : { default: fallback }),
   });
+  const selectionProps: Fields = {
+    requires: { type: 'array', items: text },
+    prefer: { type: 'array', items: text },
+    min_memory_gb: numeric(0, 4096, 0),
+    gpu_api: { type: 'string', enum: ['any', 'cuda', 'metal'] },
+    min_gpu_memory_gb: numeric(0, 1024, 0),
+    gpu_model: text,
+    include_on_demand: bool,
+    include_wakeable: bool,
+    include_cloud: bool,
+    allow_wake: bool,
+    wake_wait_sec: numeric(0, 600, 60),
+    acquire_lease: bool,
+    lease_ttl_sec: numeric(60, 86400),
+  };
   function tool(name: string, description: string, readOnlyHint: boolean, destructiveHint: boolean,
-    properties: Fields, required: string[] = ['host'], schema: Fields = {}) {
+    properties: Fields, required: string[] = ['host'], schema: Fields = {}, allowAutoHost = false) {
     return {
       name, description, annotations: { readOnlyHint, destructiveHint, openWorldHint: true },
-      inputSchema: { type: 'object', properties: { ...(required.includes('host') ? { host } : {}), ...properties }, required, ...schema },
+      inputSchema: {
+        type: 'object',
+        properties: { ...(required.includes('host') ? { host: allowAutoHost ? autoHost : host } : {}), ...properties },
+        required,
+        ...schema,
+      },
     };
   }
 
@@ -827,15 +1218,29 @@ export function remoteTools(hostIds: string[]) {
       }, []),
     tool('remote_host_power', '查询、唤醒或停止登记主机。stop 会停止 GCP 虚拟机或令 Fleet 主机休眠，先获得用户确认。',
       false, false, { action: { type: 'string', enum: ['status', 'wake', 'stop'] }, wait_sec: numeric(0, 600, 60) }, ['host', 'action']),
-    tool('remote_exec', '通过 SSH 运行短命令。优先使用 argv，command 由远端 bash -lc 执行。长任务使用 remote_job_start。',
+    tool('remote_exec', '通过 SSH 运行短命令。优先使用 argv，command 由远端 bash -lc 执行。支持 host="auto" 一键选机与可选 Fleet 租约。',
       false, true, { command: text, argv: { type: 'array', items: text, minItems: 1 }, cwd: text,
-        timeout_sec: numeric(1, 600, 30), max_output_bytes: numeric(1, MAX_OUTPUT, 32768) }, ['host'],
-      { oneOf: [{ required: ['command'] }, { required: ['argv'] }] }),
-    tool('remote_job_start', '启动可在断连后继续运行的远端后台任务。', false, true,
-      { command: text, cwd: text }, ['host', 'command']),
-    tool('remote_job_status', '查看远端任务状态与日志，使用 next_offset 增量读取 stdout。', true, false,
+        timeout_sec: numeric(1, 600, 30), max_output_bytes: numeric(1, MAX_OUTPUT, 32768), ...selectionProps }, ['host'],
+      { oneOf: [{ required: ['command'] }, { required: ['argv'] }] }, true),
+    tool('remote_job_start', '启动可在断连后继续运行的远端后台任务。支持 host="auto" 一键选机，并在指定 acquire_lease=true 时自动在结束/终止后释放租约。', false, true,
+      { command: text, cwd: text, ...selectionProps }, ['host', 'command'], {}, true),
+    tool('remote_repo_run', '在远端隔离 git worktree 中执行指定 Git 引用的代码切片任务（fetch + detached worktree + sync 执行并自动清理，或 mode="job" 转后台任务）。',
+      false, true, {
+        repo_name: text,
+        git_ref: text,
+        remote_url: text,
+        mode: { type: 'string', enum: ['sync', 'job'] },
+        keep_worktree: bool,
+        command: text,
+        argv: { type: 'array', items: text, minItems: 1 },
+        cwd: text,
+        timeout_sec: numeric(1, 600, 120),
+        max_output_bytes: numeric(1, MAX_OUTPUT, 32768),
+        ...selectionProps,
+      }, ['host', 'repo_name'], { oneOf: [{ required: ['command'] }, { required: ['argv'] }] }, true),
+    tool('remote_job_status', '查看远端任务状态与日志，使用 next_offset 增量读取 stdout。任务终态时自动补录运行历史并释放关联租约。', true, false,
       { job_id: text, tail_bytes: numeric(1, MAX_OUTPUT, 16384), offset: numeric(0, Number.MAX_SAFE_INTEGER) }, ['host', 'job_id']),
-    tool('remote_job_kill', '先发送 TERM，再在宽限期后清理远端任务进程组。', false, false,
+    tool('remote_job_kill', '先发送 TERM，再在宽限期后清理远端任务进程组，并自动释放关联租约。', false, false,
       { job_id: text }, ['host', 'job_id']),
     tool('remote_job_list', '列出该主机最近的远端后台任务。', true, false, { limit: numeric(1, 100, 20) }),
     tool('remote_read_file', '读取远端 UTF-8 文本，不经过 shell 转义。', true, false,
