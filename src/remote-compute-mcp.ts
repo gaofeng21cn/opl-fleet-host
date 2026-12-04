@@ -56,8 +56,15 @@ async function handle(line: string) {
     case 'ping':
       return send(id, {});
     case 'tools/list': {
-      const inventory = await call('list_remote_hosts', {}, true).catch(() => null) as { hosts?: { host_id: string }[] } | null;
-      return send(id, { tools: remoteTools(inventory?.hosts?.map(({ host_id }) => host_id) ?? []) });
+      const inventory = await call('list_remote_hosts', {}, true).catch(() => null) as {
+        hosts?: { host_id: string; preferred_for?: string[] }[];
+      } | null;
+      const hosts = inventory?.hosts ?? [];
+      const hostIds = hosts.map(({ host_id }) => host_id);
+      const preferTags = Array.from(new Set(
+        hosts.flatMap(({ preferred_for }) => Array.isArray(preferred_for) ? preferred_for : []),
+      )).sort();
+      return send(id, { tools: remoteTools(hostIds, preferTags) });
     }
     case 'tools/call': {
       try {

@@ -8,7 +8,7 @@ import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
-import { executeRemoteComputeTool, remoteToolTimeout } from '../src/remote-compute.ts';
+import { executeRemoteComputeTool, remoteTools, remoteToolTimeout } from '../src/remote-compute.ts';
 
 const repo = path.resolve(import.meta.dirname, '..');
 const fleetId = 'workstation';
@@ -628,5 +628,112 @@ test('resolves userspace PATH, records terminal job history once, coordinates le
   // Verify lease acquisition overhead is included in daemon timeout budgets
   assert.equal(remoteToolTimeout('remote_exec', { acquire_lease: true }), 80_000);
   assert.equal(remoteToolTimeout('remote_job_start', { acquire_lease: true }), 75_000);
+  assert.equal(remoteToolTimeout('remote_job_start', { host: 'auto' }), 75_000);
+  assert.equal(remoteToolTimeout('remote_job_start', { host: 'auto', acquire_lease: false }), 40_000);
   assert.equal(remoteToolTimeout('remote_repo_run', { mode: 'sync', timeout_sec: 120, acquire_lease: true }), 230_000);
+  assert.equal(remoteToolTimeout('remote_repo_run', { host: 'auto', mode: 'sync', timeout_sec: 120 }), 230_000);
+
+  // 8. remote_repo_run with host="auto" auto-acquires & releases Fleet lease by default and logs selection metadata
+  const autoRepoRun = await remoteCall<{
+    host_id: string;
+    exit_code: number;
+    stdout: string;
+    lease_id?: string;
+    lease_released?: boolean;
+  }>('remote_repo_run', {
+    host: 'auto',
+    repo_name: 'demo-repo',
+    git_ref: 'main',
+    prefer: ['gpu'],
+    requires: ['linux'],
+    mode: 'sync',
+    command: 'echo auto-repo-lease-ok',
+  });
+  assert.equal(autoRepoRun.host_id, fleetId);
+  assert.equal(autoRepoRun.exit_code, 0);
+  assert.match(autoRepoRun.stdout, /auto-repo-lease-ok/);
+  assert.equal(autoRepoRun.lease_id, 'lease-uuid-123');
+  assert.equal(autoRepoRun.lease_released, true);
+  assert.equal(fs.existsSync(leaseStateFile), false);
+  const logAfterAutoRepo = fs.readFileSync(log, 'utf8');
+  assert.match(logAfterAutoRepo, /run-record .*--dispatch-id lease-uuid-123 --score 760 --requires linux --prefer gpu/);
+
+  // 9. Older opl-fleet rejecting extended run-record options falls back cleanly to base flags
+  fs.writeFileSync(bin + '/opl-fleet', [
+    '#!/usr/bin/env python3',
+    'import os, sys',
+    'args = sys.argv[1:]',
+    'with open(os.environ["OPL_TEST_REMOTE_LOG"], "a") as out:',
+    '    out.write("compat-fleet " + " ".join(args) + "\\n")',
+    'if "run-record" in args and "--dispatch-id" in args:',
+    '    sys.stderr.write("No such option: --dispatch-id\\n")',
+    '    sys.exit(2)',
+  ].join('\n'), { mode: 0o700 });
+  const compatExec = await remoteCall<{ exit_code: number; stdout: string }>('remote_exec', {
+    host: fleetId,
+    prefer: ['gpu'],
+    argv: ['printf', '%s', 'compat-ok'],
+  });
+  assert.equal(compatExec.exit_code, 0);
+  assert.equal(compatExec.stdout, 'compat-ok');
+  const compatCalls = fs.readFileSync(log, 'utf8');
+  assert.match(compatCalls, /compat-fleet .*run-record .*--prefer gpu/);
+  assert.match(compatCalls, /compat-fleet (?!.*--dispatch-id).*run-record .*--executed-on workstation/);
+});
+
+test('remoteTools schema avoids top-level combinators and MCP tools/list exposes sorted prefer enum', async (t) => {
+  const { root, bin } = fixture(t);
+  const directTools = remoteTools(['workstation', 'mbp-i9'], ['general', 'gpu', 'linux']);
+  for (const tool of directTools) {
+    assert.equal('oneOf' in tool.inputSchema, false, `${tool.name} must not define top-level oneOf`);
+    assert.equal('anyOf' in tool.inputSchema, false, `${tool.name} must not define top-level anyOf`);
+    assert.equal('allOf' in tool.inputSchema, false, `${tool.name} must not define top-level allOf`);
+    const props = tool.inputSchema.properties as Record<string, { items?: { enum?: string[] } }>;
+    if (props.prefer) {
+      assert.deepEqual(props.prefer.items?.enum, ['general', 'gpu', 'linux']);
+    }
+  }
+
+  // Test real stdio MCP handshake with multi-node preferred_for aggregation (OPL_DAEMON_MODE=off)
+  const nodesFile = path.join(root, 'instance', 'fleet', 'nodes.json');
+  const nodesData = JSON.parse(fs.readFileSync(nodesFile, 'utf8')) as { nodes: Record<string, Record<string, unknown>> };
+  nodesData.nodes['mbp-i9'] = {
+    approved: true,
+    display_name: 'i9',
+    availability_policy: 'always_on',
+    labels: ['intel'],
+    scheduling: { site: 'home', network_tier: 'lan', preferred_for: ['general', 'gpu'], priority: 700 },
+  };
+  fs.writeFileSync(nodesFile, JSON.stringify(nodesData), { mode: 0o600 });
+
+  const mcp = spawn(process.execPath, ['--experimental-strip-types', path.join(repo, 'src', 'remote-compute-mcp.ts')], {
+    cwd: repo,
+    env: { ...process.env, OPL_DAEMON_MODE: 'off', PATH: bin + path.delimiter + process.env.PATH },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  let stdout = '';
+  let stderr = '';
+  mcp.stdout.on('data', (chunk: Buffer) => { stdout += chunk.toString(); });
+  mcp.stderr.on('data', (chunk: Buffer) => { stderr += chunk.toString(); });
+  mcp.stdin.write(JSON.stringify({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'tools/list',
+    params: {},
+  }) + '\n');
+  mcp.stdin.end();
+  const [code] = await once(mcp, 'close');
+  assert.equal(code, 0, stderr);
+  const reply = JSON.parse(stdout.trim()) as {
+    result: {
+      tools: Array<{
+        name: string;
+        inputSchema: Record<string, unknown> & { properties: Record<string, { items?: { enum?: string[] } }> };
+      }>;
+    };
+  };
+  const repoTool = reply.result.tools.find((entry) => entry.name === 'remote_repo_run');
+  assert.ok(repoTool);
+  assert.equal('oneOf' in repoTool.inputSchema, false);
+  assert.deepEqual(repoTool.inputSchema.properties.prefer.items?.enum, ['general', 'gpu']);
 });
