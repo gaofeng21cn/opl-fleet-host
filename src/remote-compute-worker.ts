@@ -106,10 +106,27 @@ def working_directory(options):
     roots = options.get('roots')
     return checked_path(options.get('cwd') or (roots[0] if roots else '.'), roots)
 
+def worker_env():
+    env = os.environ.copy()
+    existing = [p for p in env.get('PATH', '').split(os.pathsep) if p]
+    seen = set(existing)
+    home_dir = Path.home()
+    for extra in (
+        str(home_dir / '.local' / 'bin'),
+        str(home_dir / '.orbstack' / 'bin'),
+        '/opt/homebrew/bin',
+        '/usr/local/bin',
+    ):
+        if extra not in seen and os.path.isdir(extra):
+            existing.append(extra)
+            seen.add(extra)
+    env['PATH'] = os.pathsep.join(existing)
+    return env
+
 def exec_command(options):
     cwd = working_directory(options)
     try:
-        proc = subprocess.Popen(options['argv'], cwd=cwd, stdin=subprocess.DEVNULL, start_new_session=True)
+        proc = subprocess.Popen(options['argv'], cwd=cwd, env=worker_env(), stdin=subprocess.DEVNULL, start_new_session=True)
     except FileNotFoundError:
         print('找不到远端命令或工作目录。', file=sys.stderr)
         return 127
@@ -194,7 +211,7 @@ def job_worker(directory, options, lock_fd):
         atomic_text(directory / 'pid', os.getpid())
         try:
             with (directory / 'stdout.log').open('wb') as out, (directory / 'stderr.log').open('wb') as err:
-                proc = subprocess.Popen(options['argv'], cwd=options['cwd'], stdin=subprocess.DEVNULL, stdout=out, stderr=err)
+                proc = subprocess.Popen(options['argv'], cwd=options['cwd'], env=worker_env(), stdin=subprocess.DEVNULL, stdout=out, stderr=err)
                 while proc.poll() is None:
                     if (directory / 'cancel').exists():
                         os.killpg(os.getpgrp(), signal.SIGTERM)
