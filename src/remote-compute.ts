@@ -297,6 +297,8 @@ export async function executeRemoteComputeTool(name: string, rawArgs: unknown = 
   if (name === 'remote_host_power') return hostPower(host, args);
 
   const cwd = optionalString(args.cwd, 'cwd');
+  const requires = args.requires === undefined ? [] : stringList(args.requires, 'requires');
+  const prefer = args.prefer === undefined ? [] : stringList(args.prefer, 'prefer');
   if (name === 'remote_exec') {
     const argv = commandArguments(args, blacklist, true);
     const timeout = integer(args.timeout_sec, 30, 1, 600, 'timeout_sec');
@@ -318,6 +320,10 @@ export async function executeRemoteComputeTool(name: string, rawArgs: unknown = 
         timedOut,
         startedAt,
         finishedAt,
+        dispatchId: leaseSetup.lease?.lease_id,
+        score: selection?.score,
+        requires,
+        prefer,
       });
       return {
         host_id: host.id, channel, exit_code: result.code,
@@ -342,7 +348,7 @@ export async function executeRemoteComputeTool(name: string, rawArgs: unknown = 
     const id = Date.now() + '-' + randomBytes(8).toString('hex');
     const startedAt = new Date().toISOString();
     const summary = redactRouteText(host, summarizeCommand(args));
-    const leaseSetup = await maybeAcquireLease(host, args, 3600, 'rc-job-' + id);
+    const leaseSetup = await maybeAcquireLease(host, args, 3600, 'rc-job-' + id, Boolean(selection));
     let response: Fields;
     try {
       response = await workerJson(host, 'start', {
@@ -362,6 +368,10 @@ export async function executeRemoteComputeTool(name: string, rawArgs: unknown = 
       timedOut: false,
       startedAt,
       finishedAt: startedAt,
+      dispatchId: leaseSetup.lease?.lease_id,
+      score: selection?.score,
+      requires,
+      prefer,
     });
     return {
       ...response,
@@ -604,16 +614,20 @@ async function recordFleetRunHistory(host: Host, entry: {
   timedOut: boolean;
   startedAt: string;
   finishedAt: string;
+  dispatchId?: string;
+  score?: number;
+  requires?: string[];
+  prefer?: string[];
 }): Promise<void> {
   if (host.source === 'companion_config' || process.env.OPL_REMOTE_COMPUTE_RECORD_HISTORY === '0') return;
   const executable = fleetExecutable();
   if (!executable) return;
   const summary = redactRouteText(host, entry.summary) || 'remote-compute';
-  const cliArgs: string[] = [];
+  const baseArgs: string[] = [];
   const { pointer } = fleetPaths();
   const instancePath = string(readObject(pointer).path);
-  if (instancePath) cliArgs.push('--instance', expandHome(instancePath));
-  cliArgs.push(
+  if (instancePath) baseArgs.push('--instance', expandHome(instancePath));
+  baseArgs.push(
     'run-record',
     '--run-id', entry.runId,
     '--executed-on', host.id,
@@ -623,11 +637,19 @@ async function recordFleetRunHistory(host: Host, entry: {
     '--started-at', entry.startedAt,
     '--finished-at', entry.finishedAt,
   );
-  if (entry.cwd) cliArgs.push('--cwd-label', path.basename(entry.cwd));
-  if (entry.exitCode !== null && Number.isInteger(entry.exitCode)) cliArgs.push('--exit-code', String(entry.exitCode));
-  if (entry.timedOut) cliArgs.push('--timed-out');
+  if (entry.cwd) baseArgs.push('--cwd-label', path.basename(entry.cwd));
+  if (entry.exitCode !== null && Number.isInteger(entry.exitCode)) baseArgs.push('--exit-code', String(entry.exitCode));
+  if (entry.timedOut) baseArgs.push('--timed-out');
+  const extraArgs: string[] = [];
+  if (entry.dispatchId) extraArgs.push('--dispatch-id', entry.dispatchId);
+  if (typeof entry.score === 'number' && Number.isSafeInteger(entry.score)) extraArgs.push('--score', String(entry.score));
+  if (entry.requires?.length) extraArgs.push('--requires', entry.requires.join(','));
+  if (entry.prefer?.length) extraArgs.push('--prefer', entry.prefer.join(','));
   const env = { ...commandEnv(), PYTHONDONTWRITEBYTECODE: '1' };
-  await run(executable, cliArgs, 4000, 4096, undefined, env).catch(() => null);
+  const result = await run(executable, [...baseArgs, ...extraArgs], 4000, 4096, undefined, env).catch(() => null);
+  if (extraArgs.length && (!result || result.code !== 0)) {
+    await run(executable, baseArgs, 4000, 4096, undefined, env).catch(() => null);
+  }
 }
 
 function stringList(value: unknown, field: string): string[] {
@@ -731,16 +753,26 @@ async function maybeAcquireLease(
   args: Fields,
   defaultTtlSec: number,
   prefix: string,
+  autoDefaultLease = false,
 ): Promise<{ lease?: LeaseHandle; skippedReason?: string }> {
   if (args.acquire_lease !== undefined && typeof args.acquire_lease !== 'boolean') {
     throw new Error('acquire_lease 必须是布尔值。');
   }
   const ttl = integer(args.lease_ttl_sec, Math.max(60, Math.min(86_400, defaultTtlSec)), 60, 86_400, 'lease_ttl_sec');
-  if (args.acquire_lease !== true) return {};
+  const explicit = args.acquire_lease === true;
+  const autoDefault = args.acquire_lease === undefined && autoDefaultLease;
+  if (!explicit && !autoDefault) return {};
   if (host.source === 'companion_config') return { skippedReason: 'non_fleet_host' };
+  if (autoDefault && !fleetExecutable()) return { skippedReason: 'opl_fleet_unavailable' };
   const ownerTask = `${prefix}-${randomBytes(4).toString('hex')}`;
-  const lease = await acquireFleetLease(host, { ownerTask, ownerRun: ownerTask, ttlSec: ttl });
-  return { lease };
+  try {
+    const lease = await acquireFleetLease(host, { ownerTask, ownerRun: ownerTask, ttlSec: ttl });
+    return { lease };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : '';
+    if (explicit || /存在活动租约/.test(message)) throw err;
+    return { skippedReason: 'auto_lease_skipped' };
+  }
 }
 
 async function releaseFleetLease(lease: LeaseHandle): Promise<boolean> {
@@ -785,6 +817,7 @@ async function finalizeJobTerminalResponse(host: Host, id: string, rawResponse: 
   const cwd = string(terminalEvent.cwd);
   const exitCode = typeof response.exit_code === 'number' && Number.isInteger(response.exit_code)
     ? response.exit_code : null;
+  const lease = parseLeaseHandle(terminalEvent.lease);
   await recordFleetRunHistory(host, {
     runId: 'rc-job-' + id,
     status: response.status === 'completed' ? 'completed' : 'failed',
@@ -794,8 +827,8 @@ async function finalizeJobTerminalResponse(host: Host, id: string, rawResponse: 
     timedOut: false,
     startedAt,
     finishedAt,
+    dispatchId: lease?.lease_id,
   });
-  const lease = parseLeaseHandle(terminalEvent.lease);
   if (lease) {
     response.lease_released = await releaseFleetLease(lease);
   }
@@ -903,7 +936,9 @@ async function executeRepoRun(
   const startedAt = new Date().toISOString();
   const jobId = Date.now() + '-' + randomBytes(8).toString('hex');
   const defaultTtl = mode === 'job' ? 3600 : Math.max(300, timeout + 180);
-  const leaseSetup = await maybeAcquireLease(host, args, defaultTtl, mode === 'job' ? 'rc-repo-job-' + jobId : 'rc-repo');
+  const requires = args.requires === undefined ? [] : stringList(args.requires, 'requires');
+  const prefer = args.prefer === undefined ? [] : stringList(args.prefer, 'prefer');
+  const leaseSetup = await maybeAcquireLease(host, args, defaultTtl, mode === 'job' ? 'rc-repo-job-' + jobId : 'rc-repo', Boolean(selection));
   const workerTimeout = mode === 'job' ? 90_000 : (timeout + 60) * 1000;
   let leaseReleased: boolean | undefined;
 
@@ -934,6 +969,10 @@ async function executeRepoRun(
         timedOut: false,
         startedAt,
         finishedAt: startedAt,
+        dispatchId: leaseSetup.lease?.lease_id,
+        score: selection?.score,
+        requires,
+        prefer,
       });
       return {
         ...response,
@@ -956,6 +995,10 @@ async function executeRepoRun(
       timedOut,
       startedAt,
       finishedAt,
+      dispatchId: leaseSetup.lease?.lease_id,
+      score: selection?.score,
+      requires,
+      prefer,
     });
     if (leaseSetup.lease) {
       leaseReleased = await releaseFleetLease(leaseSetup.lease);
@@ -1147,7 +1190,9 @@ export function remoteToolTimeout(name: string, args: Fields): number {
   const wakeExtra = args.host === 'auto' && args.allow_wake === true
     ? (integer(args.wake_wait_sec, 60, 0, 600, 'wake_wait_sec') + 20) * 1000
     : 0;
-  const leaseExtra = args.acquire_lease === true ? 35_000 : 0;
+  const autoLease = (name === 'remote_repo_run' || name === 'remote_job_start')
+    && args.host === 'auto' && args.acquire_lease !== false;
+  const leaseExtra = (args.acquire_lease === true || autoLease) ? 35_000 : 0;
   if (name === 'remote_exec') return (integer(args.timeout_sec, 30, 1, 600, 'timeout_sec') + 15) * 1000 + wakeExtra + leaseExtra;
   if (name === 'remote_repo_run') {
     const mode = args.mode === 'job' ? 'job' : 'sync';
@@ -1161,7 +1206,7 @@ export function remoteToolTimeout(name: string, args: Fields): number {
   return name === 'remote_host_power' && args.action === 'stop' ? 130_000 : 40_000;
 }
 
-export function remoteTools(hostIds: string[]) {
+export function remoteTools(hostIds: string[], preferTags: string[] = []) {
   const host = {
     type: 'string', pattern: HOST_ID.source,
     ...(hostIds.length ? { enum: hostIds } : {}),
@@ -1178,9 +1223,21 @@ export function remoteTools(hostIds: string[]) {
   const numeric = (minimum: number, maximum: number, fallback?: number) => ({
     type: 'integer', minimum, maximum, ...(fallback === undefined ? {} : { default: fallback }),
   });
+  const requiresProp = {
+    type: 'array',
+    items: text,
+    description: '必须满足的硬件或运行时特征（如 docker、x86_64、wsl、cuda、metal、tart、vmware、android-emulator）。',
+  };
+  const preferProp = {
+    type: 'array',
+    items: preferTags.length ? { type: 'string', enum: preferTags } : text,
+    description: '可选负载偏好桶（如 general、linux、gpu、apple-gui；每命中一项在选机时加 400 分，留空则按综合在线与优先级选最佳节点）。',
+  };
+  const commandDesc = 'shell 命令字符串，由远端 bash -lc 执行（与 argv 二选一）。';
+  const argvProp = { type: 'array', items: text, minItems: 1, description: '推荐：直接参数数组，绕过 shell 转义（与 command 二选一）。' };
   const selectionProps: Fields = {
-    requires: { type: 'array', items: text },
-    prefer: { type: 'array', items: text },
+    requires: requiresProp,
+    prefer: preferProp,
     min_memory_gb: numeric(0, 4096, 0),
     gpu_api: { type: 'string', enum: ['any', 'cuda', 'metal'] },
     min_gpu_memory_gb: numeric(0, 1024, 0),
@@ -1210,8 +1267,8 @@ export function remoteTools(hostIds: string[]) {
     tool('list_remote_hosts', '发现已批准的远端算力，可选探测 SSH 和 Tailscale。', true, false, { probe: bool }, []),
     tool('select_remote_host', '基于能力、专长标签、内存/GPU 需求与网络局部性筛选并排序最佳远端算力节点（优先复用 opl-fleet 评分，不可用时回退本地注册表评分）。', true, false,
       {
-        requires: { type: 'array', items: text },
-        prefer: { type: 'array', items: text },
+        requires: requiresProp,
+        prefer: preferProp,
         min_memory_gb: numeric(0, 4096, 0),
         gpu_api: { type: 'string', enum: ['any', 'cuda', 'metal'] },
         min_gpu_memory_gb: numeric(0, 1024, 0),
@@ -1222,26 +1279,26 @@ export function remoteTools(hostIds: string[]) {
       }, []),
     tool('remote_host_power', '查询、唤醒或停止登记主机。stop 会停止 GCP 虚拟机或令 Fleet 主机休眠，先获得用户确认。',
       false, false, { action: { type: 'string', enum: ['status', 'wake', 'stop'] }, wait_sec: numeric(0, 600, 60) }, ['host', 'action']),
-    tool('remote_exec', '通过 SSH 运行短命令。优先使用 argv，command 由远端 bash -lc 执行。支持 host="auto" 一键选机与可选 Fleet 租约。',
-      false, true, { command: text, argv: { type: 'array', items: text, minItems: 1 }, cwd: text,
+    tool('remote_exec', '通过 SSH 运行短命令。提供 argv（推荐）或 command（二选一），command 由远端 bash -lc 执行。支持 host="auto" 一键选机与可选 Fleet 租约。',
+      false, true, { command: { type: 'string', description: commandDesc }, argv: argvProp, cwd: text,
         timeout_sec: numeric(1, 600, 30), max_output_bytes: numeric(1, MAX_OUTPUT, 32768), ...selectionProps }, ['host'],
-      { oneOf: [{ required: ['command'] }, { required: ['argv'] }] }, true),
-    tool('remote_job_start', '启动可在断连后继续运行的远端后台任务。支持 host="auto" 一键选机，并在指定 acquire_lease=true 时自动在结束/终止后释放租约。', false, true,
-      { command: text, cwd: text, ...selectionProps }, ['host', 'command'], {}, true),
-    tool('remote_repo_run', '在远端隔离 git worktree 中执行指定 Git 引用的代码切片任务（fetch + detached worktree + sync 执行并自动清理，或 mode="job" 转后台任务）。',
+      {}, true),
+    tool('remote_job_start', '启动可在断连后继续运行的远端后台任务。支持 host="auto" 一键选机（默认自动申请并在结束/终止后释放 Fleet 租约）。', false, true,
+      { command: { type: 'string', description: '要在后台启动的 shell 命令字符串。' }, cwd: text, ...selectionProps }, ['host', 'command'], {}, true),
+    tool('remote_repo_run', '在远端隔离 git worktree 中执行指定 Git 引用的代码切片任务（fetch + detached worktree + sync 执行并自动清理，或 mode="job" 转后台任务）；提供 argv（推荐）或 command（二选一），host="auto" 时默认自动申请并在完成后释放 Fleet 租约。',
       false, true, {
         repo_name: text,
         git_ref: text,
         remote_url: text,
         mode: { type: 'string', enum: ['sync', 'job'] },
         keep_worktree: bool,
-        command: text,
-        argv: { type: 'array', items: text, minItems: 1 },
+        command: { type: 'string', description: commandDesc },
+        argv: argvProp,
         cwd: text,
         timeout_sec: numeric(1, 600, 120),
         max_output_bytes: numeric(1, MAX_OUTPUT, 32768),
         ...selectionProps,
-      }, ['host', 'repo_name'], { oneOf: [{ required: ['command'] }, { required: ['argv'] }] }, true),
+      }, ['host', 'repo_name'], {}, true),
     tool('remote_job_status', '查看远端任务状态与日志，使用 next_offset 增量读取 stdout。任务终态时自动补录运行历史并释放关联租约。', true, false,
       { job_id: text, tail_bytes: numeric(1, MAX_OUTPUT, 16384), offset: numeric(0, Number.MAX_SAFE_INTEGER) }, ['host', 'job_id']),
     tool('remote_job_kill', '先发送 TERM，再在宽限期后清理远端任务进程组，并自动释放关联租约。', false, false,
