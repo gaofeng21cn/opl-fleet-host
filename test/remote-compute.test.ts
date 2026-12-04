@@ -8,7 +8,7 @@ import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
-import { executeRemoteComputeTool } from '../src/remote-compute.ts';
+import { executeRemoteComputeTool, remoteToolTimeout } from '../src/remote-compute.ts';
 
 const repo = path.resolve(import.meta.dirname, '..');
 const fleetId = 'workstation';
@@ -624,4 +624,9 @@ test('resolves userspace PATH, records terminal job history once, coordinates le
     remoteCall('remote_repo_run', { host: fleetId, repo_name: '../escape', argv: ['true'] }),
     /repo_name/,
   );
+
+  // Verify lease acquisition overhead is included in daemon timeout budgets
+  assert.equal(remoteToolTimeout('remote_exec', { acquire_lease: true }), 80_000);
+  assert.equal(remoteToolTimeout('remote_job_start', { acquire_lease: true }), 75_000);
+  assert.equal(remoteToolTimeout('remote_repo_run', { mode: 'sync', timeout_sec: 120, acquire_lease: true }), 230_000);
 });
