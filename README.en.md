@@ -10,25 +10,25 @@
 
 <h1 align="center">OPL Fleet Host</h1>
 
-<p align="center"><strong>Zero-dependency universal local macOS companion suite for Gemini for Mac (Task Mode)</strong></p>
-<p align="center">Background desktop &amp; browser control · Native macOS menu bar · Native TypeScript host daemon · Multi-CLI dispatch (Codex, Claude Code, Antigravity &amp; custom CLIs) · Remote compute on approved hosts</p>
+<p align="center"><strong>Privileged macOS Fleet Host Daemon, Primary Fleet Bridge Menu Bar &amp; Multi-CLI Compute Dispatcher</strong></p>
+<p align="center">Adaptive Single-Icon Primary Bridge (Priority 100) · 45s Zero-SSH-Storm Live Probes &amp; Remote Job Reaper · Background Desktop &amp; Browser Control · Multi-CLI Dispatch (Codex, Claude Code, Antigravity)</p>
 
 <p align="center">
   <img src="assets/branding/opl-gemini-companion-architecture.en.svg" alt="OPL Fleet Host architecture diagram" width="100%" />
 </p>
 
-OPL Fleet Host extends sandboxed **Gemini for Mac (Task Mode)** with three Local MCP servers.
-1. **Background desktop & browser control**: Inspect and automate macOS apps and Chrome tabs without stealing foreground focus.
-2. **Host-daemon multi-CLI dispatch**: Run engineering, testing, and debugging tasks asynchronously outside the Gemini sandbox via **Codex, Claude Code, Antigravity, or any custom CLI**.
-3. **Remote compute** on approved OPL Fleet hosts and GCP Spot VMs, with SSH commands, persistent jobs, file I/O, and power controls.
+OPL Fleet Host (formerly `opl-gemini-companion`) serves as the **primary menu bar bridge (`OPL Fleet Bridge`) and privileged macOS host daemon** for the OPL Fleet desktop suite, while providing three decoupled Local MCP servers for sandboxed clients such as **Gemini for Mac (Task Mode)**:
+1. **Adaptive Primary Fleet Bridge & Live Fleet Sensing**: Built on `OPLFleetBridgeKit` (`priority = 100`), automatically unifying co-installed `OPL Fleet Agent` (Fuel & Pulse), `OPL Fleet Link` (Mobile Remote), and `OPL Gateway Companion` into a single status bar icon, paired with **45s zero-SSH-storm LAN TCP & Tailscale probes** (`live_probes.json`), **15s background `remote_job` terminal reaping & lease release**, and **L0/L1/L2 graded notifications**.
+2. **Background desktop & browser control**: Inspect and automate macOS apps and Chrome tabs without stealing foreground focus.
+3. **Host-daemon multi-CLI dispatch & remote compute**: Run engineering and verification tasks asynchronously outside client sandboxes via **Codex, Claude Code, Antigravity, or custom CLIs**, and execute SSH commands, durable jobs, file I/O, and WoL power controls across approved OPL Fleet hosts and GCP Spot VMs.
 
-Every built-in CLI **inherits your local authentication, Keychain, and configuration out of the box** — no third-party gateway or companion account required. All server code is written in strict **TypeScript**, executed natively on Node.js (`>= 22.18`) with **zero runtime npm dependencies**, and licensed under **Apache License 2.0**.
+Every built-in CLI **inherits your local authentication, Keychain, and configuration out of the box** — no third-party gateway required. Server code is written in strict **TypeScript**, executed natively on Node.js (`>= 22.18`) with **zero runtime npm dependencies**, and licensed under **Apache License 2.0** (preserving `/tmp/opl-gemini-companion` IPC and `~/.config/opl-gemini-companion/config.json` paths for zero-config upgrade compatibility).
 
 ## Core Components
 
-The suite consists of **1 native macOS menu bar app + 1 host daemon + 3 decoupled Local MCP servers**:
+The suite consists of **1 native macOS primary bridge app + 1 host daemon + 3 decoupled Local MCP servers**:
 
-- **`OPL Fleet Host.app` (macOS Menu Bar App)**: Native SwiftPM app (`LSUIElement`, no Dock icon) with **Sparkle 2 Ed25519-signed in-app automatic updates** and an **embedded self-contained runtime** (`Contents/Resources/companion`). Hosts `opl-agent-daemon` (inheriting macOS TCC / Full Disk Access), unifies daemon, job, and desktop driver status, and exposes native "Check for Updates…" and one-click MCP path copy actions.
+- **`OPL Fleet Host.app` (Primary Fleet Bridge App)**: Native SwiftPM + `OPLFleetBridgeKit` menu bar app (`NSApplicationDelegate`-managed `NSStatusItem`, no Dock icon) with **Sparkle 2 Ed25519-signed automatic updates** and an **embedded self-contained runtime** (`Contents/Resources/companion`). Operates standalone when installed alone, or automatically unifies co-installed Fleet modules into the 3-tab **`OPL Fleet Bridge`** popover (`Fuel & Local` · `Phone Link` · `Multi-Host Fleet`).
 - **`opl-agent-daemon` (Host Daemon, `src/agent-daemon.ts`)**: Runs outside Gemini's sandbox via dual Unix Socket + zero-network File-Queue IPC (64-char random token auth + `OPL_DAEMON_ALLOWED_ROOTS` directory allowlist), bypassing sandbox network blocks and directory restrictions cleanly.
 - **`Desktop Control` (Local MCP #1 — `bin/desktop-mcp.sh`)**: Connects to [Cua Driver](https://github.com/trycua/cua/blob/main/libs/cua-driver/README.md) by default (**background macOS app control** + **extensionless CDP browser control**), and supports plugging in any standard stdio desktop/browser MCP via `OPL_DESKTOP_MCP_BIN` (e.g., Playwright MCP). Wrapped by `src/desktop-mcp-proxy.ts` to populate `readOnlyHint` and `destructiveHint` tool annotations.
 - **`Agent Runner` (Local MCP #2 — `bin/agent-runner-mcp.sh`)**:

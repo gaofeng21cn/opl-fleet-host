@@ -10,25 +10,25 @@
 
 <h1 align="center">OPL Fleet Host</h1>
 
-<p align="center"><strong>面向 Gemini for Mac（Task Mode）的零依赖通用本地伴侣套件</strong></p>
-<p align="center">后台桌面与浏览器操控 · macOS 状态栏伴侣 · 原生 TypeScript 守护进程 · Codex / Claude Code / Antigravity / 自定义 CLI 多后端派活 · 已批准主机的远端算力</p>
+<p align="center"><strong>OPL 舰队宿主机特权守护、主舰桥状态栏（OPL Fleet Bridge）与多引擎算力调度套件</strong></p>
+<p align="center">自适应单图标主舰桥（选主权重 100） · 45s 三网免 SSH 探活与后台远端 Job 自动收口 · 后台桌面与浏览器操控 · Codex / Claude Code / Antigravity 多引擎派活</p>
 
 <p align="center">
   <img src="assets/branding/opl-gemini-companion-architecture.svg" alt="OPL Fleet Host 架构示意图" width="100%" />
 </p>
 
-OPL Fleet Host 为运行在沙盒中的 **Gemini for Mac（Task Mode）** 提供三个独立 Local MCP。
-1. **后台桌面与浏览器操控**：在不抢占前台焦点的情况下查看与操作 macOS 应用和 Chrome 标签页；
-2. **宿主机多引擎任务派活**：通过运行在沙盒外的宿主机守护进程，把编程、测试与排障任务异步派发给本机 **Codex、Claude Code、Antigravity 或任意自定义 CLI**。
-3. **跨机计算**。通过已批准的 OPL Fleet 主机和 GCP Spot VM 执行 SSH 命令、持久后台任务、文件读写与电源操作。
+OPL Fleet Host（原 `opl-gemini-companion`）是 OPL Fleet 桌面套件的 **1 号顺位主舰桥与宿主机特权守护**，同时为 **Gemini for Mac（Task Mode）** 等沙盒客户端提供三个解耦的 Local MCP：
+1. **自适应主舰桥与多机算力感知（`OPL Fleet Bridge`）**：基于 `OPLFleetBridgeKit`（`priority = 100`）自动聚合同机在线的 `OPL Fleet Agent`（本机与燃料）、`OPL Fleet Link`（手机远控）与 `OPL Gateway Companion` 为右上角单一状态栏入口；内置 **45 秒免 SSH 风暴三网探活**（写入 `live_probes.json`）、**15 秒在途远端后台 Job 自动收口与租约释放**，以及 **L0/L1/L2 三级防打扰系统通知**。
+2. **后台桌面与浏览器操控**：在不抢占前台焦点的情况下查看与操作 macOS 应用和 Chrome 标签页；
+3. **宿主机多引擎派活与跨机计算**：通过沙盒外宿主机守护进程异步派发本机 **Codex、Claude Code、Antigravity 或自定义 CLI** 任务，并在已批准的 OPL Fleet 节点与 GCP Spot VM 上执行 SSH 命令、持久后台任务、文件读写与 WoL 电源控制。
 
-默认**直接继承各 CLI 在本机已有的登录态、钥匙串与配置文件**，无需额外账号或第三方服务即可使用；全套服务端基于严格 **TypeScript** 与 Node.js（`>= 22.18`）原生类型擦除直接执行，**零第三方运行时 npm 依赖**，采用 **Apache License 2.0** 开源。
+默认**直接继承各 CLI 在本机已有的登录态、钥匙串与配置文件**，无需额外账号或第三方服务即可独立运行；服务端基于严格 **TypeScript** 与 Node.js（`>= 22.18`）原生类型擦除直接执行，**零第三方运行时 npm 依赖**，采用 **Apache License 2.0** 开源（为保证既有客户端零配置平滑升级，默认继续兼容 `/tmp/opl-gemini-companion` IPC 路径与 `~/.config/opl-gemini-companion/config.json` 配置路径）。
 
 ## 核心组件
 
-本套件由 **1 个原生状态栏伴侣 App + 1 个宿主机守护进程 + 3 个职责解耦的 Local MCP** 组成：
+本套件由 **1 个原生主舰桥状态栏应用 + 1 个宿主机守护进程 + 3 个职责解耦的 Local MCP** 组成：
 
-- **`OPL Fleet Host.app`（macOS 状态栏常驻应用）**：基于 SwiftPM 原生构建的轻量菜单栏应用（`LSUIElement`，无 Dock 图标），内置 **Sparkle 2（Ed25519 签名 `appcast.xml`）应用内自动更新**与**完全自包含的运行时载荷**（`Contents/Resources/companion`）。应用直接托管 `opl-agent-daemon`（让派生子进程继承 macOS TCC 与完全磁盘访问权限），并在统一菜单中监控服务、活跃任务、桌面驱动，提供「检查更新…」与一键复制 MCP 路径。
+- **`OPL Fleet Host.app`（主舰桥状态栏应用）**：基于 SwiftPM + `OPLFleetBridgeKit` 构建的原生菜单栏应用（`NSApplicationDelegate` 持久托管 `NSStatusItem`，无 Dock 图标），内置 **Sparkle 2（Ed25519 签名 `appcast.xml`）自动更新**与**自包含运行时载荷**（`Contents/Resources/companion`）。单装时独立展示宿主与远端任务状态；同机装有 `OPL Fleet Agent` 或 `OPL Fleet Link` 时自动合体为 **`OPL Fleet Bridge`** 三标签页弹窗（① 本机与燃料 · ② 手机远控 · ③ 多机舰队）。
 - **`opl-agent-daemon`（宿主机守护进程，`src/agent-daemon.ts`）**：运行在 Gemini 沙盒之外，通过 Unix Socket 与零网络文件队列（File-Queue IPC）双通道承接请求（64 位随机令牌鉴权 + `OPL_DAEMON_ALLOWED_ROOTS` 目录白名单），干净绕开沙盒断网与目录隔离限制。
 - **`Desktop Control`（Local MCP #1：`bin/desktop-mcp.sh`）**：默认对接 [Cua Driver](https://github.com/trycua/cua/blob/main/libs/cua-driver/README.md)（同时覆盖**后台桌面操控**与**无插件 CDP 浏览器操控**），也支持通过 `OPL_DESKTOP_MCP_BIN` 插入任意标准 stdio 桌面或浏览器 MCP（如 Playwright MCP）；内置代理 `src/desktop-mcp-proxy.ts` 会自动为只读和写入类工具补齐 `readOnlyHint` 与 `destructiveHint` 注解。
 - **`Agent Runner`（Local MCP #2：`bin/agent-runner-mcp.sh`）**：
