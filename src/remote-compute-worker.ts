@@ -209,6 +209,22 @@ def write_terminal_exit(directory, code):
     atomic_text(directory / 'finished_at', datetime.datetime.now(datetime.timezone.utc).isoformat())
     atomic_text(directory / 'exit_code', code)
 
+def cleanup_job_worktree(meta):
+    wt_info = meta.get('worktree_cleanup') if isinstance(meta, dict) else None
+    if not isinstance(wt_info, dict):
+        return
+    base_repo = wt_info.get('base_repo')
+    wt_path = wt_info.get('worktree_path')
+    if not wt_path or not os.path.exists(wt_path):
+        return
+    env = worker_env()
+    if base_repo and os.path.isdir(base_repo):
+        run_git(base_repo, ['worktree', 'remove', '--force', wt_path], env, timeout=30)
+        shutil.rmtree(wt_path, ignore_errors=True)
+        run_git(base_repo, ['worktree', 'prune'], env, timeout=15)
+    else:
+        shutil.rmtree(wt_path, ignore_errors=True)
+
 def claim_terminal_event(directory, state):
     if state.get('status') == 'running':
         return None
@@ -224,6 +240,7 @@ def claim_terminal_event(directory, state):
         meta = {}
     if not isinstance(meta, dict):
         meta = {}
+    cleanup_job_worktree(meta)
     finished_at = None
     try:
         finished_at = (directory / 'finished_at').read_text(encoding='utf-8').strip() or None
@@ -276,6 +293,11 @@ def clean_jobs(root):
         try:
             code_file = directory / 'exit_code'
             if code_file.is_file() and code_file.stat().st_mtime < cutoff:
+                try:
+                    meta = json.loads((directory / 'meta.json').read_text(encoding='utf-8'))
+                    cleanup_job_worktree(meta)
+                except (OSError, ValueError):
+                    pass
                 shutil.rmtree(directory)
         except OSError:
             pass
@@ -310,6 +332,8 @@ def job_tool(action, options, source):
         )
         if options.get('lease') is not None:
             meta['lease'] = options['lease']
+        if options.get('worktree_cleanup') is not None:
+            meta['worktree_cleanup'] = options['worktree_cleanup']
         atomic_text(directory / 'meta.json', json.dumps(meta, ensure_ascii=True))
         with (directory / 'running').open('x+b') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
@@ -333,6 +357,27 @@ def job_tool(action, options, source):
         return dict(job_id=directory.name, pid=proc.pid)
     if directory.is_symlink() or not (directory / 'pid').is_file():
         raise ToolError('找不到该远端任务。')
+    if action == 'update_lease':
+        next_lease = options.get('lease')
+        previous_lease = options.get('previous_lease')
+        if not isinstance(next_lease, dict) or not isinstance(previous_lease, dict):
+            raise ToolError('租约 CAS 参数不完整。')
+        try:
+            meta_path = directory / 'meta.json'
+            meta = json.loads(meta_path.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            meta = {}
+        if not isinstance(meta, dict):
+            meta = {}
+        current_lease = meta.get('lease')
+        if not isinstance(current_lease, dict):
+            raise ToolError('租约已被并发更新。')
+        for field in ('lease_id', 'generation', 'nonce', 'owner_task'):
+            if current_lease.get(field) != previous_lease.get(field):
+                raise ToolError('租约已被并发更新。')
+        meta['lease'] = next_lease
+        atomic_text(meta_path, json.dumps(meta, ensure_ascii=True))
+        return dict(updated=True)
     state = job_state(directory)
     if action == 'kill':
         if state['status'] == 'running':
@@ -427,6 +472,10 @@ def repo_run(options, source):
                 'started_at': options.get('started_at'),
                 'summary': options.get('summary'),
                 'lease': options.get('lease'),
+                'worktree_cleanup': None if options.get('keep_worktree') else {
+                    'base_repo': base_repo,
+                    'worktree_path': wt_path,
+                },
             }
             res = job_tool('start', job_opts, source)
             return dict(res, commit=commit, worktree_path=wt_path, worktree_cleaned=False)

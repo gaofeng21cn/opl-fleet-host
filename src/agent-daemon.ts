@@ -110,6 +110,40 @@ function atomicWriteJson(targetPath: string, data: unknown): void {
   fs.renameSync(tmpPath, targetPath);
 }
 
+const IPC_STALE_FILE_TTL_MS = 10 * 60 * 1000;
+
+function assertSafeOwnedDirectory(dirPath: string): void {
+  const stat = fs.lstatSync(dirPath);
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    throw new Error(`Unsafe daemon state directory (must be a real directory): ${dirPath}`);
+  }
+  if (typeof process.getuid === 'function' && stat.uid !== process.getuid()) {
+    throw new Error(`Unsafe daemon state directory owner (uid ${stat.uid} !== ${process.getuid()}): ${dirPath}`);
+  }
+}
+
+function sweepStaleIpcFiles(dirPath: string, maxAgeMs = IPC_STALE_FILE_TTL_MS): void {
+  const now = Date.now();
+  let entries: string[];
+  try {
+    entries = fs.readdirSync(dirPath);
+  } catch {
+    return;
+  }
+  for (const name of entries) {
+    if (!name.endsWith('.json') && !name.includes('.tmp')) continue;
+    const fullPath = path.join(dirPath, name);
+    try {
+      const st = fs.lstatSync(fullPath);
+      if (now - st.mtimeMs >= maxAgeMs) {
+        fs.rmSync(fullPath, { force: true });
+      }
+    } catch {
+      // ignore concurrent unlink
+    }
+  }
+}
+
 export async function startAgentDaemon({
   stateRoot = process.env.OPL_BRIDGE_STATE_DIR || '/tmp/opl-gemini-companion',
   enableUnixSocket = process.env.OPL_DAEMON_DISABLE_UNIX_SOCKET !== '1',
@@ -126,7 +160,10 @@ export async function startAgentDaemon({
     } catch {
       // ignore
     }
+    assertSafeOwnedDirectory(dirPath);
   }
+  sweepStaleIpcFiles(paths.ipcReqDir);
+  sweepStaleIpcFiles(paths.ipcResDir);
 
   const token = ensureToken(paths.tokenPath);
   const jobManager = new JobManager(stateRoot);
@@ -323,6 +360,7 @@ export async function startAgentDaemon({
     }
   };
 
+  let ipcGcTimer: ReturnType<typeof setInterval> | null = null;
   if (enableFileIpc) {
     try {
       ipcWatcher = fs.watch(paths.ipcReqDir, () => scanFileQueue());
@@ -336,6 +374,11 @@ export async function startAgentDaemon({
     if (socketActive) {
       ipcTimer.unref();
     }
+    ipcGcTimer = setInterval(() => {
+      sweepStaleIpcFiles(paths.ipcReqDir);
+      sweepStaleIpcFiles(paths.ipcResDir);
+    }, 120_000);
+    ipcGcTimer.unref();
     scanFileQueue();
   }
 
@@ -354,6 +397,7 @@ export async function startAgentDaemon({
     if (closed) return;
     closed = true;
     if (ipcTimer) clearInterval(ipcTimer);
+    if (ipcGcTimer) clearInterval(ipcGcTimer);
     if (ipcWatcher) {
       try {
         ipcWatcher.close();

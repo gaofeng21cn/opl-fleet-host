@@ -1179,6 +1179,46 @@ test('requestDaemon does not replay via file IPC on Unix socket timeout and daem
   });
 });
 
+test('daemon sweeps stale IPC files and rejects a symlinked IPC directory', async () => {
+  const stateDir = `/tmp/opl-bridge-test-${process.pid}-ipc-security`;
+  fs.rmSync(stateDir, { recursive: true, force: true });
+  const daemon = await startAgentDaemon({ stateRoot: stateDir, enableFileIpc: true });
+  const staleReq = path.join(daemon.paths.ipcReqDir, 'stale.json');
+  const staleRes = path.join(daemon.paths.ipcResDir, 'stale-response.json');
+  const recentReq = path.join(daemon.paths.ipcReqDir, 'recent.tmp');
+  for (const file of [staleReq, staleRes, recentReq]) {
+    fs.writeFileSync(file, '{}', { mode: 0o600 });
+  }
+  const old = new Date(Date.now() - 11 * 60 * 1000);
+  fs.utimesSync(staleReq, old, old);
+  fs.utimesSync(staleRes, old, old);
+  await daemon.stop();
+
+  const restarted = await startAgentDaemon({ stateRoot: stateDir, enableFileIpc: true });
+  try {
+    assert.equal(fs.existsSync(staleReq), false);
+    assert.equal(fs.existsSync(staleRes), false);
+    assert.equal(fs.existsSync(recentReq), true);
+  } finally {
+    await restarted.stop();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+
+  const symlinkRoot = `/tmp/opl-bridge-test-${process.pid}-ipc-symlink`;
+  const targetRoot = `/tmp/opl-bridge-test-${process.pid}-ipc-target`;
+  fs.rmSync(symlinkRoot, { recursive: true, force: true });
+  fs.rmSync(targetRoot, { recursive: true, force: true });
+  fs.mkdirSync(path.join(symlinkRoot, 'ipc'), { recursive: true });
+  fs.mkdirSync(targetRoot, { recursive: true });
+  fs.symlinkSync(targetRoot, path.join(symlinkRoot, 'ipc', 'req'));
+  await assert.rejects(
+    startAgentDaemon({ stateRoot: symlinkRoot, enableFileIpc: true }),
+    /Unsafe daemon state directory/,
+  );
+  fs.rmSync(symlinkRoot, { recursive: true, force: true });
+  fs.rmSync(targetRoot, { recursive: true, force: true });
+});
+
 test('custom CLI backends in config.json integrate end-to-end in local mode and daemon mode', async () => {
   const stateDir = `/tmp/opl-bridge-test-${process.pid}-custom-cli`;
   fs.rmSync(stateDir, { recursive: true, force: true });

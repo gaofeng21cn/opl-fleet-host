@@ -834,9 +834,9 @@ async function releaseFleetLease(lease: LeaseHandle): Promise<boolean> {
   return result?.code === 0;
 }
 
-async function renewFleetLease(lease: LeaseHandle, ttlSec = 3600): Promise<boolean> {
+async function renewFleetLease(lease: LeaseHandle, ttlSec = 3600): Promise<LeaseHandle | null> {
   const executable = fleetExecutable();
-  if (!executable) return false;
+  if (!executable) return null;
   const cliArgs = [
     ...fleetBaseArgs(),
     'lease', 'renew', lease.node_id,
@@ -848,7 +848,10 @@ async function renewFleetLease(lease: LeaseHandle, ttlSec = 3600): Promise<boole
   ];
   const env = { ...commandEnv(), PYTHONDONTWRITEBYTECODE: '1' };
   const result = await run(executable, cliArgs, 8_000, 16_384, undefined, env).catch(() => null);
-  return result?.code === 0;
+  if (!result || result.code !== 0) return null;
+  const payload = parseObject(result.stdout.toString());
+  const next = parseLeaseHandle({ node_id: lease.node_id, ...object(payload.lease) });
+  return next && next.lease_id === lease.lease_id ? next : null;
 }
 
 function parseLeaseHandle(raw: unknown): LeaseHandle | undefined {
@@ -873,7 +876,15 @@ async function finalizeJobTerminalResponse(host: Host, id: string, rawResponse: 
   if (!hasTerminal || response.status === 'running') {
     if (response.status === 'running' && activeLease) {
       response.lease_id = activeLease.lease_id;
-      response.lease_renewed = await renewFleetLease(activeLease, 3600);
+      const renewed = await renewFleetLease(activeLease, 3600);
+      response.lease_renewed = renewed !== null;
+      if (renewed) {
+        await workerJson(host, 'update_lease', {
+          id,
+          lease: renewed,
+          previous_lease: activeLease,
+        }).catch(() => null);
+      }
     }
     return response;
   }

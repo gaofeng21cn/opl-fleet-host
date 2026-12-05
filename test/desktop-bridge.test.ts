@@ -6,6 +6,7 @@ import readline from 'node:readline';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { startAgentDaemon } from '../src/agent-daemon.ts';
+import { DesktopBridgeManager } from '../src/desktop-daemon-bridge.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -305,6 +306,72 @@ test('desktop-mcp-proxy --daemon-auto falls back to direct local spawn when daem
   } finally {
     await client.close();
     fs.rmSync(emptyStateDir, { recursive: true, force: true });
+    fs.rmSync(mockDir, { recursive: true, force: true });
+  }
+});
+
+test('desktop bridge drains and closes a session when its final pending request times out', async () => {
+  const mockDir = `/tmp/opl-desktop-bridge-timeout-mock-${process.pid}`;
+  fs.rmSync(mockDir, { recursive: true, force: true });
+  fs.mkdirSync(mockDir, { recursive: true });
+  const driver = path.join(mockDir, 'hanging-driver.mjs');
+  fs.writeFileSync(
+    driver,
+    `#!/usr/bin/env node
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  const message = JSON.parse(line);
+  if (message.method === 'initialize') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: message.id,
+      result: {
+        protocolVersion: '2024-11-05',
+        capabilities: { tools: {} },
+        serverInfo: { name: 'hanging-driver', version: '1' },
+      },
+    }) + '\\n');
+  }
+});
+`,
+    { mode: 0o755 },
+  );
+  const manager = new DesktopBridgeManager({
+    defaultTimeoutMs: 1000,
+    env: {
+      ...process.env,
+      OPL_DESKTOP_BACKEND: 'custom',
+      OPL_DESKTOP_MCP_BIN: driver,
+    },
+  });
+  try {
+    const initialized = await manager.sendRpc('timeout-audit', {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: { protocolVersion: '2024-11-05' },
+    });
+    assert.equal(
+      (initialized.result as Record<string, Record<string, unknown>>).serverInfo.name,
+      'hanging-driver',
+    );
+    manager.sendNotification('timeout-audit', {
+      jsonrpc: '2.0',
+      method: 'notifications/initialized',
+    });
+    await assert.rejects(
+      manager.sendRpc('timeout-audit', {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: 'list_apps', arguments: {} },
+      }, 1000),
+      /timed out/i,
+    );
+    assert.equal(manager.getStatus().active_sessions, 0);
+  } finally {
+    await manager.shutdown();
     fs.rmSync(mockDir, { recursive: true, force: true });
   }
 });

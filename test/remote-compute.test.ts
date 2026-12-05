@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { EventEmitter, once } from 'node:events';
 import fs from 'node:fs';
 import net from 'node:net';
@@ -443,6 +443,7 @@ test('resolves userspace PATH, records terminal job history once, coordinates le
 
   // 2. Smart opl-fleet mock supporting select, lease acquire/release, and run-record
   const leaseStateFile = path.join(path.dirname(log), 'active-lease.json');
+  const leaseRenewLog = path.join(path.dirname(log), 'lease-renew.json');
   fs.writeFileSync(bin + '/opl-fleet', [
     '#!/usr/bin/env python3',
     'import json, os, sys',
@@ -460,6 +461,13 @@ test('resolves userspace PATH, records terminal job history once, coordinates le
     '    owner = args[args.index("--owner-task") + 1]',
     '    lease = {"node_id": node, "lease_id": "lease-uuid-123", "generation": 1, "nonce": "0"*32, "owner_task": owner}',
     '    with open(state_file, "w") as f: json.dump(lease, f)',
+    '    print(json.dumps({"lease": lease}))',
+    'elif "renew" in args:',
+    '    with open(state_file) as f: lease = json.load(f)',
+    '    lease["generation"] += 1',
+    '    lease["nonce"] = "1"*32',
+    '    with open(state_file, "w") as f: json.dump(lease, f)',
+    '    with open(' + JSON.stringify(leaseRenewLog) + ', "w") as f: json.dump(lease, f)',
     '    print(json.dumps({"lease": lease}))',
     'elif "lease" in args and "release" in args:',
     '    if os.path.exists(state_file): os.remove(state_file)',
@@ -502,7 +510,7 @@ test('resolves userspace PATH, records terminal job history once, coordinates le
   const jobStart = await remoteCall<{ job_id: string; host_id: string; lease_id?: string; nonce?: string }>('remote_job_start', {
     host: 'auto',
     prefer: ['gpu'],
-    command: 'opl-smoke-uv',
+    command: 'sleep 1; opl-smoke-uv',
     acquire_lease: true,
     lease_ttl_sec: 120,
   });
@@ -529,6 +537,12 @@ test('resolves userspace PATH, records terminal job history once, coordinates le
   assert.equal(jobStatus.output.trim(), 'uv-smoke-9.9');
   assert.equal(jobStatus.lease_released, true);
   assert.equal(fs.existsSync(leaseStateFile), false);
+  const renewedLease = JSON.parse(fs.readFileSync(leaseRenewLog, 'utf8')) as {
+    generation: number;
+    nonce: string;
+  };
+  assert.ok(renewedLease.generation >= 2);
+  assert.equal(renewedLease.nonce, '1'.repeat(32));
 
   const callsBeforeSecondPoll = fs.readFileSync(log, 'utf8');
   const terminalRecordsBefore = (callsBeforeSecondPoll.match(/run-record .* --status completed/g) || []).length;
@@ -877,4 +891,51 @@ test('space-free symlink launcher resolves companion repo even across symlinked 
   const lines = stdout.trim().split('\n').map((line) => JSON.parse(line));
   assert.equal(lines[0].result.serverInfo.name, 'opl-remote-compute');
   assert.equal(lines[1].result.tools.length, 11);
+});
+
+test('update_lease applies only when the previous generation and nonce still match', async (t) => {
+  const { remote } = fixture(t);
+  const jobsRoot = path.join(remote, '.opl-remote-jobs');
+  const jobId = '1700000000000-0123456789abcdef';
+  const directory = path.join(jobsRoot, jobId);
+  fs.mkdirSync(directory, { recursive: true });
+  fs.writeFileSync(path.join(directory, 'pid'), String(process.pid));
+  fs.writeFileSync(path.join(directory, 'running'), '');
+  const previous = {
+    node_id: fleetId,
+    lease_id: 'lease-cas-1',
+    generation: 1,
+    nonce: '0'.repeat(32),
+    owner_task: 'audit-cas',
+  };
+  const next = { ...previous, generation: 2, nonce: '1'.repeat(32) };
+  fs.writeFileSync(
+    path.join(directory, 'meta.json'),
+    JSON.stringify({ lease: previous }),
+    { mode: 0o600 },
+  );
+  const workerSource = (await import('../src/remote-compute-worker.ts')).REMOTE_WORKER;
+  const worker = (action: string, options: Record<string, unknown>) => {
+    const result = spawnSync('python3', ['-c', workerSource, action, JSON.stringify(options)], {
+      env: { ...process.env, HOME: remote, OPL_USER_HOME: remote },
+      encoding: 'utf8',
+    });
+    return { code: result.status, stdout: result.stdout, stderr: result.stderr };
+  };
+
+  const stale = worker('update_lease', {
+    id: jobId,
+    lease: next,
+    previous_lease: { ...previous, generation: 0 },
+  });
+  assert.notEqual(stale.code, 0);
+  assert.match(stale.stderr, /租约已被并发更新/);
+
+  const applied = worker('update_lease', {
+    id: jobId,
+    lease: next,
+    previous_lease: previous,
+  });
+  assert.equal(applied.code, 0, applied.stderr);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(directory, 'meta.json'), 'utf8')).lease, next);
 });

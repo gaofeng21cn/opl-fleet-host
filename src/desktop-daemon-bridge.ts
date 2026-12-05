@@ -232,6 +232,9 @@ export class DesktopBridgeManager {
     return new Promise<Record<string, unknown>>((resolve, reject) => {
       const timer = setTimeout(() => {
         session.pending.delete(key);
+        if (session.pending.size === 0) {
+          this.teardownSession(session, `Desktop MCP request timed out after ${effectiveTimeout}ms`);
+        }
         reject(new Error(`Desktop MCP request timed out after ${effectiveTimeout}ms`));
       }, effectiveTimeout);
 
@@ -285,7 +288,9 @@ export class DesktopBridgeManager {
     if (!session.child.stdin.writable) {
       throw new Error('Desktop MCP stdin is not writable.');
     }
-    session.child.stdin.write(`${JSON.stringify(message)}\n`);
+    session.child.stdin.write(`${JSON.stringify(message)}\n`, () => {
+      // Ignore broken pipe on fire-and-forget notifications if child exited concurrently.
+    });
     return { accepted: true };
   }
 
@@ -341,6 +346,9 @@ export class DesktopBridgeManager {
       env: childEnv,
       shell: false,
       stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    child.stdin.on('error', () => {
+      // Prevent uncaught EPIPE from crashing the host daemon if child exits mid-write.
     });
 
     const stderrTail: string[] = [];
