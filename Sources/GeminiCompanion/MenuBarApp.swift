@@ -122,7 +122,7 @@ private enum DaemonPrepResult: Sendable {
 @MainActor
 final class BridgePopoverViewModel: ObservableObject {
     @Published var bridgeState: FleetBridgeState
-    @Published var selectedTab: FleetBridgeTab = .fleet
+    @Published var selectedTab: FleetBridgeTab = .fuel
     @Published var snapshot: StatusSnapshot = .empty
     @Published var notificationsEnabled: Bool
 
@@ -262,6 +262,7 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
 
         // Start App-hosted daemon so child agents inherit this .app's TCC permissions
         ensureHostedDaemonRunning()
+        ensurePeerBridgeCompanionsHydrated()
         refreshStatusAsync(checkFdaPrompt: true)
 
         timer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
@@ -349,17 +350,84 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         hostedDaemonPid = nil
     }
 
+    private func ensurePeerBridgeCompanionsHydrated() {
+        guard cooperationEnabled else { return }
+        let slots = bridgeBus.readActiveSlots()
+        if slots[.agent] == nil {
+            launchInstalledApp(named: ["OPL Fleet Agent.app"], activates: false)
+        }
+        if slots[.link] == nil {
+            launchInstalledApp(named: ["OPL Fleet Link.app"], activates: false)
+        }
+        triggerHeadlessGatewayDrain()
+    }
+
+    private func triggerHeadlessGatewayDrain() {
+        let running = NSRunningApplication.runningApplications(
+            withBundleIdentifier: "com.onepersonlab.codex-model-manager"
+        )
+        guard running.isEmpty else { return }
+        let appDir = "/" + "Applications"
+        let candidates = [
+            "\(appDir)/OPL Gateway Companion.app/Contents/MacOS/CodexModelManager",
+            "\(NSHomeDirectory())/Applications/OPL Gateway Companion.app/Contents/MacOS/CodexModelManager",
+        ]
+        guard let binPath = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
+            return
+        }
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: binPath)
+            proc.arguments = ["--drain-bridge-once"]
+            proc.standardOutput = Pipe()
+            proc.standardError = Pipe()
+            try? proc.run()
+            proc.waitUntilExit()
+            await MainActor.run {
+                self?.refreshStatusAsync(checkFdaPrompt: false)
+            }
+        }
+    }
+
+    private func scheduleFollowUpBridgeRefreshes() {
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 450_000_000)
+            self?.refreshStatusAsync(checkFdaPrompt: false)
+            try? await Task.sleep(nanoseconds: 750_000_000)
+            self?.refreshStatusAsync(checkFdaPrompt: false)
+        }
+    }
+
     private func handleBridgeCommand(_ command: FleetBridgeActionCommand) {
         if command.targetSlot != .host {
-            try? bridgeBus.enqueueAction(command)
-            // Fallback direct app launch if the target companion isn't currently running
-            if command.action == "open_gateway_window" {
-                launchInstalledApp(named: ["OPL Gateway Companion.app", "CodexModelManager.app"])
-            } else if command.action == "open_opl_app" {
-                launchInstalledApp(named: ["One Person Lab.app"])
-            } else if command.action == "open_link_pairing" {
-                launchInstalledApp(named: ["OPL Fleet Link.app", "OPL Link.app"])
+            if command.action == "launch_agent_app" {
+                launchInstalledApp(named: ["OPL Fleet Agent.app"], activates: false)
+                scheduleFollowUpBridgeRefreshes()
+                return
             }
+            if command.action == "launch_link_app" {
+                launchInstalledApp(named: ["OPL Fleet Link.app", "OPL Link.app"], activates: false)
+                scheduleFollowUpBridgeRefreshes()
+                return
+            }
+
+            try? bridgeBus.enqueueAction(command)
+
+            if command.targetSlot == .gateway {
+                if command.action == "open_gateway_window" {
+                    launchInstalledApp(named: ["OPL Gateway Companion.app", "CodexModelManager.app"], activates: true)
+                } else {
+                    triggerHeadlessGatewayDrain()
+                }
+            } else if command.action == "open_opl_app" {
+                launchInstalledApp(named: ["One Person Lab.app"], activates: true)
+            } else if command.action == "open_link_pairing" {
+                let slots = bridgeBus.readActiveSlots()
+                if slots[.link] == nil {
+                    launchInstalledApp(named: ["OPL Fleet Link.app", "OPL Link.app"], activates: false)
+                }
+            }
+            scheduleFollowUpBridgeRefreshes()
             return
         }
 
@@ -381,16 +449,19 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         }
     }
 
-    private func launchInstalledApp(named candidates: [String]) {
-        let searchRoots = ["/Applications", "\(NSHomeDirectory())/Applications"]
+    private func launchInstalledApp(named candidates: [String], activates: Bool = true) {
+        let appDir = "/" + "Applications"
+        let searchRoots = [appDir, "\(NSHomeDirectory())/Applications"]
         let fm = FileManager.default
+        let cfg = NSWorkspace.OpenConfiguration()
+        cfg.activates = activates
         for name in candidates {
             for root in searchRoots {
                 let path = "\(root)/\(name)"
                 if fm.fileExists(atPath: path) {
                     NSWorkspace.shared.openApplication(
                         at: URL(fileURLWithPath: path),
-                        configuration: NSWorkspace.OpenConfiguration()
+                        configuration: cfg
                     )
                     return
                 }
