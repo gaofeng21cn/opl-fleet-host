@@ -343,7 +343,8 @@ test('standalone MCP uses the daemon registry and executes SSH through file IPC'
   const [code] = await once(mcp, 'close');
   assert.equal(code, 0, stderr);
   const messages = stdout.trim().split('\n').map((line) => JSON.parse(line));
-  assert.deepEqual(messages.find((m) => m.id === 1).result.serverInfo, { name: 'opl-remote-compute', version: '0.2.4' });
+  const expectedVersion = JSON.parse(fs.readFileSync(path.join(repo, 'package.json'), 'utf8')).version as string;
+  assert.deepEqual(messages.find((m) => m.id === 1).result.serverInfo, { name: 'opl-remote-compute', version: expectedVersion });
   const tools = messages.find((m) => m.id === 2).result.tools as Array<{ name: string; inputSchema: { properties: { host?: { enum: string[] } } } }>;
   assert.equal(tools.length, 11);
   assert.deepEqual(tools.find((tool) => tool.name === 'remote_exec')?.inputSchema.properties.host?.enum, ['auto', cloudId, 'local-node', 'self-node', fleetId]);

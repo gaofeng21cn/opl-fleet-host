@@ -3,12 +3,31 @@ import { requestDaemon } from './daemon-client.ts';
 import { executeRemoteComputeTool, remoteToolTimeout, remoteTools } from './remote-compute.ts';
 
 type Fields = Record<string, unknown>;
-const serverInfo = { name: 'opl-remote-compute', version: '0.2.4' };
+const serverInfo = { name: 'opl-remote-compute', version: '0.3.1' };
+let initializedClientCarrier: string | undefined;
+
+function normalizeCarrierName(raw: unknown): string | undefined {
+  if (typeof raw !== 'string' || !raw.trim()) return undefined;
+  const lower = raw.trim().toLowerCase();
+  if (lower.includes('codex')) return 'codex';
+  if (lower.includes('antigravity') || lower === 'agy') return 'antigravity';
+  if (lower.includes('gemini')) return 'gemini';
+  if (lower.includes('claude')) return 'claude';
+  if (lower.includes('opl') || lower.includes('studio')) return 'opl-app';
+  return lower.replace(/[^a-z0-9._-]/g, '-').slice(0, 32) || undefined;
+}
 
 async function call(name: string, args: Fields, forSchema = false) {
+  const enrichedArgs: Fields = (
+    !forSchema &&
+    initializedClientCarrier &&
+    (name === 'remote_exec' || name === 'remote_job_start' || name === 'remote_repo_run')
+  )
+    ? { ...args, _origin_carrier: initializedClientCarrier }
+    : args;
   const mode = (process.env.OPL_DAEMON_MODE || 'auto').toLowerCase();
   if (mode !== 'off') {
-    const remote = await requestDaemon({ action: 'remote_tool', name, args }, {
+    const remote = await requestDaemon({ action: 'remote_tool', name, args: enrichedArgs }, {
       timeoutMs: forSchema ? 1200 : remoteToolTimeout(name, args),
       forceTransport: process.env.OPL_DAEMON_TRANSPORT || 'file_ipc',
     });
@@ -20,10 +39,10 @@ async function call(name: string, args: Fields, forSchema = false) {
       throw new Error('宿主机守护进程未返回结果。请先核对已提交操作的状态。');
     }
     if (mode === 'required' || remote?.unavailable) {
-      throw new Error('宿主机守护进程不可用。请启动 OPL Fleet Host 或 opl-agent-daemon，并检查文件 IPC 权限。');
+      throw new Error('宿主机守护进程不可用。请启动 OPL Fleet Host（OPL Fleet Host）或 opl-agent-daemon，并检查文件 IPC 权限。');
     }
   }
-  return executeRemoteComputeTool(name, args);
+  return executeRemoteComputeTool(name, enrichedArgs);
 }
 
 function send(id: unknown, result: unknown, error?: { code: number; message: string }) {
@@ -46,13 +65,18 @@ async function handle(line: string) {
   if (id === undefined) return;
 
   switch (request.method) {
-    case 'initialize':
+    case 'initialize': {
+      const clientInfo = params?.clientInfo && typeof params.clientInfo === 'object'
+        ? params.clientInfo as Fields
+        : undefined;
+      initializedClientCarrier = normalizeCarrierName(clientInfo?.name) || normalizeCarrierName(process.env.OPL_ORIGIN_CARRIER);
       return send(id, {
         protocolVersion: ['2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25'].includes(String(params?.protocolVersion))
           ? params?.protocolVersion : '2024-11-05',
         capabilities: { tools: {} },
         serverInfo,
       });
+    }
     case 'ping':
       return send(id, {});
     case 'tools/list': {

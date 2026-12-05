@@ -6,10 +6,14 @@ import { pathToFileURL } from 'node:url';
 import { DesktopBridgeManager } from './desktop-daemon-bridge.ts';
 import { JobManager } from './job-store.ts';
 import { executeRunnerTool } from './runner-core.ts';
-import { executeRemoteComputeTool } from './remote-compute.ts';
+import {
+  executeRemoteComputeTool,
+  probeFleetNodesForBridge,
+  reapInflightRemoteJobsOnce,
+} from './remote-compute.ts';
 import type { RunnerToolArgs } from './runner-core.ts';
 
-const DAEMON_VERSION = '0.3.0';
+const DAEMON_VERSION = '0.3.1';
 const MAX_RPC_LINE_BYTES = 32 * 1024 * 1024;
 
 export interface DaemonPaths {
@@ -152,9 +156,11 @@ export async function startAgentDaemon({
 }: StartDaemonOptions = {}): Promise<RunningDaemon> {
   const paths = getDaemonPaths(stateRoot);
   fs.mkdirSync(paths.stateRoot, { recursive: true, mode: 0o700 });
+  assertSafeOwnedDirectory(paths.stateRoot);
   fs.mkdirSync(paths.ipcReqDir, { recursive: true, mode: 0o700 });
   fs.mkdirSync(paths.ipcResDir, { recursive: true, mode: 0o700 });
   for (const dirPath of [paths.stateRoot, paths.ipcDir, paths.ipcReqDir, paths.ipcResDir]) {
+    assertSafeOwnedDirectory(dirPath);
     try {
       fs.chmodSync(dirPath, 0o700);
     } catch {
@@ -231,6 +237,9 @@ export async function startAgentDaemon({
         const result = req.action === 'remote_tool'
           ? await executeRemoteComputeTool(String(req.name || ''), req.args || {})
           : await executeRunnerTool(jobManager, String(req.name || ''), req.args || {});
+        if (req.action === 'remote_tool' && (req.name === 'remote_host_power' || req.name === 'remote_job_start' || req.name === 'remote_repo_run')) {
+          void probeFleetNodesForBridge(paths.stateRoot).catch(() => {});
+        }
         return { id: req.id ?? null, ok: true, result };
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
@@ -392,12 +401,30 @@ export async function startAgentDaemon({
   };
   atomicWriteJson(paths.metaPath, meta);
 
+  let fleetProbeTimer: ReturnType<typeof setInterval> | null = null;
+  let remoteReaperTimer: ReturnType<typeof setInterval> | null = null;
+  if (process.env.OPL_DISABLE_FLEET_BACKGROUND_PROBE !== '1') {
+    void probeFleetNodesForBridge(paths.stateRoot).catch(() => {});
+    fleetProbeTimer = setInterval(() => {
+      void probeFleetNodesForBridge(paths.stateRoot).catch(() => {});
+    }, 45_000);
+    fleetProbeTimer.unref();
+  }
+  if (process.env.OPL_DISABLE_REMOTE_JOB_REAPER !== '1') {
+    remoteReaperTimer = setInterval(() => {
+      void reapInflightRemoteJobsOnce(paths.stateRoot).catch(() => {});
+    }, 15_000);
+    remoteReaperTimer.unref();
+  }
+
   let closed = false;
   async function stop(): Promise<void> {
     if (closed) return;
     closed = true;
     if (ipcTimer) clearInterval(ipcTimer);
     if (ipcGcTimer) clearInterval(ipcGcTimer);
+    if (fleetProbeTimer) clearInterval(fleetProbeTimer);
+    if (remoteReaperTimer) clearInterval(remoteReaperTimer);
     if (ipcWatcher) {
       try {
         ipcWatcher.close();

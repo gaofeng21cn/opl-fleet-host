@@ -203,6 +203,7 @@ export async function requestDaemon(
   const ctx = readDaemonContext(stateRoot);
   if (!ctx) return null;
   if (
+    payload.action === 'tool' ||
     payload.action === 'remote_tool' ||
     payload.action === 'ping' ||
     payload.action === 'desktop_rpc' ||

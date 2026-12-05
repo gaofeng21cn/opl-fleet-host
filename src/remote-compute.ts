@@ -9,6 +9,16 @@ import path from 'node:path';
 import { getCompanionConfigPath } from './gateway-env.ts';
 import { resolveExecutable } from './backends.ts';
 import { REMOTE_WORKER } from './remote-compute-worker.ts';
+import {
+  readInflightRemoteJobs,
+  recordBridgeDispatchAndNotify,
+  recordBridgeLeaseConflictNotification,
+  registerInflightRemoteJob,
+  resolveOriginProvenance,
+  unregisterInflightRemoteJob,
+  writeFleetNodesToBridgeSnapshot,
+  type BridgeNodeSnapshot,
+} from './fleet-bridge-host.ts';
 
 type Fields = Record<string, unknown>;
 type Source = 'opl_fleet' | 'companion_config' | 'merged';
@@ -142,6 +152,8 @@ function loadRegistry() {
 function hostSummary(host: Host) {
   const { id, source, isLocal, metadata, powerKind } = host;
   const scheduling = object(metadata.scheduling);
+  const rawPriority = metadata.priority ?? scheduling.priority;
+  const priority = typeof rawPriority === 'number' ? rawPriority : null;
   return {
     host_id: id,
     source,
@@ -153,7 +165,7 @@ function hostSummary(host: Host) {
     site: string(metadata.site ?? scheduling.site) ?? null,
     network_tier: string(metadata.network_tier ?? scheduling.network_tier) ?? (isLocal ? 'lan' : null),
     preferred_for: strings(metadata.preferred_for ?? scheduling.preferred_for) ?? [],
-    priority: typeof (metadata.priority ?? scheduling.priority) === 'number' ? metadata.priority ?? scheduling.priority : null,
+    priority,
     power_kind: powerKind,
     sleep_configured: host.fleetSleep && (powerKind === 'wol' || powerKind === 'opl_fleet'),
   };
@@ -323,6 +335,7 @@ export async function executeRemoteComputeTool(name: string, rawArgs: unknown = 
       const { result, channel } = await runWorker(host, 'exec', { argv, cwd, timeout }, timeout * 1000 + 500, limit);
       const finishedAt = new Date().toISOString();
       const timedOut = result.timedOut || result.code === 124;
+      const prov = resolveOriginProvenance(args);
       await recordFleetRunHistory(host, {
         runId: 'rc-exec-' + randomBytes(6).toString('hex'),
         status: timedOut ? 'timed_out' : result.code === 0 ? 'completed' : 'failed',
@@ -336,6 +349,12 @@ export async function executeRemoteComputeTool(name: string, rawArgs: unknown = 
         score: selection?.score,
         requires,
         prefer,
+        originNode: prov.originNode,
+        originCarrier: prov.originCarrier,
+        originContext: prov.originContext ?? undefined,
+        routeChannel: channel,
+        woken: selection?.woken === true,
+        isBackgroundOrRepoJob: false,
       });
       return {
         host_id: host.id, channel, exit_code: result.code,
@@ -371,6 +390,17 @@ export async function executeRemoteComputeTool(name: string, rawArgs: unknown = 
       if (leaseSetup.lease) await releaseFleetLease(leaseSetup.lease);
       throw err;
     }
+    const prov = resolveOriginProvenance(args);
+    registerInflightRemoteJob({
+      job_id: id,
+      host_id: host.id,
+      started_at: startedAt,
+      summary,
+      cwd,
+      origin_carrier: prov.originCarrier,
+      origin_context: prov.originContext ?? undefined,
+      woken: selection?.woken === true,
+    });
     await recordFleetRunHistory(host, {
       runId: 'rc-job-' + id,
       status: 'started',
@@ -384,6 +414,11 @@ export async function executeRemoteComputeTool(name: string, rawArgs: unknown = 
       score: selection?.score,
       requires,
       prefer,
+      originNode: prov.originNode,
+      originCarrier: prov.originCarrier,
+      originContext: prov.originContext ?? undefined,
+      woken: selection?.woken === true,
+      isBackgroundOrRepoJob: true,
     });
     return {
       ...response,
@@ -659,11 +694,37 @@ async function recordFleetRunHistory(host: Host, entry: {
   score?: number;
   requires?: string[];
   prefer?: string[];
+  originNode?: string;
+  originCarrier?: string;
+  originContext?: string;
+  routeChannel?: string | null;
+  woken?: boolean;
+  isBackgroundOrRepoJob?: boolean;
 }): Promise<void> {
+  const summary = redactRouteText(host, entry.summary) || 'remote-compute';
+  const durationMs = Math.max(0, Date.parse(entry.finishedAt) - Date.parse(entry.startedAt)) || 0;
+  recordBridgeDispatchAndNotify(
+    {
+      run_id: entry.runId,
+      origin_node: entry.originNode || os.hostname().split('.')[0] || 'local',
+      origin_carrier: entry.originCarrier || 'mcp',
+      origin_context: entry.originContext || (entry.cwd ? path.basename(entry.cwd) : null),
+      executed_on: host.id,
+      route_channel: entry.routeChannel ?? null,
+      command_summary: summary,
+      status: entry.status,
+      started_at: entry.startedAt,
+      finished_at: entry.finishedAt,
+      duration_ms: durationMs,
+      exit_code: entry.exitCode,
+      woken: entry.woken === true,
+      fallback: false,
+    },
+    { isBackgroundOrRepoJob: entry.isBackgroundOrRepoJob },
+  );
   if (host.source === 'companion_config' || process.env.OPL_REMOTE_COMPUTE_RECORD_HISTORY === '0') return;
   const executable = fleetExecutable();
   if (!executable) return;
-  const summary = redactRouteText(host, entry.summary) || 'remote-compute';
   const baseArgs: string[] = [
     ...fleetBaseArgs(),
     'run-record',
@@ -683,6 +744,11 @@ async function recordFleetRunHistory(host: Host, entry: {
   if (typeof entry.score === 'number' && Number.isSafeInteger(entry.score)) extraArgs.push('--score', String(entry.score));
   if (entry.requires?.length) extraArgs.push('--requires', entry.requires.join(','));
   if (entry.prefer?.length) extraArgs.push('--prefer', entry.prefer.join(','));
+  if (entry.originNode) extraArgs.push('--origin-node', entry.originNode);
+  if (entry.originCarrier) extraArgs.push('--origin-carrier', entry.originCarrier);
+  if (entry.originContext) extraArgs.push('--origin-context', entry.originContext);
+  if (entry.routeChannel) extraArgs.push('--route-channel', entry.routeChannel);
+  if (entry.woken) extraArgs.push('--woken');
   const env = { ...commandEnv(), PYTHONDONTWRITEBYTECODE: '1' };
   const result = await run(executable, [...baseArgs, ...extraArgs], 4000, 4096, undefined, env).catch(() => null);
   if (extraArgs.length && (!result || result.code !== 0)) {
@@ -783,6 +849,7 @@ async function acquireFleetLease(host: Host, opts: {
   }
   const detail = redactRouteText(host, (result.stderr.toString() + '\n' + result.stdout.toString()).trim());
   if (/active lease/i.test(detail)) {
+    recordBridgeLeaseConflictNotification(host.id, '目标主机存在活动租约，已拦截并发占用。');
     throw new Error('目标主机存在活动租约，拒绝并发占用。');
   }
   if (/lease admission rejected/i.test(detail)) {
@@ -888,10 +955,11 @@ async function finalizeJobTerminalResponse(host: Host, id: string, rawResponse: 
     }
     return response;
   }
+  const inflight = unregisterInflightRemoteJob(id);
   const finishedAt = string(terminalEvent.finished_at) ?? new Date().toISOString();
-  const startedAt = string(terminalEvent.started_at) ?? finishedAt;
-  const summary = string(terminalEvent.summary) ?? `remote-job ${id}`;
-  const cwd = string(terminalEvent.cwd);
+  const startedAt = string(terminalEvent.started_at) ?? inflight?.started_at ?? finishedAt;
+  const summary = string(terminalEvent.summary) ?? inflight?.summary ?? `remote-job ${id}`;
+  const cwd = string(terminalEvent.cwd) ?? inflight?.cwd;
   const exitCode = typeof response.exit_code === 'number' && Number.isInteger(response.exit_code)
     ? response.exit_code : null;
   const lease = parseLeaseHandle(terminalEvent.lease);
@@ -905,6 +973,11 @@ async function finalizeJobTerminalResponse(host: Host, id: string, rawResponse: 
     startedAt,
     finishedAt,
     dispatchId: lease?.lease_id,
+    originCarrier: inflight?.origin_carrier,
+    originContext: inflight?.origin_context,
+    routeChannel: inflight?.route_channel ?? null,
+    woken: inflight?.woken === true,
+    isBackgroundOrRepoJob: true,
   });
   if (lease) {
     response.lease_released = await releaseFleetLease(lease);
@@ -1036,7 +1109,18 @@ async function executeRepoRun(
       ...(mode === 'job' && leaseSetup.lease ? { lease: leaseSetup.lease } : {}),
     }, workerTimeout);
     const finishedAt = new Date().toISOString();
+    const prov = resolveOriginProvenance(args, path.basename(repoName));
     if (mode === 'job') {
+      registerInflightRemoteJob({
+        job_id: jobId,
+        host_id: host.id,
+        started_at: startedAt,
+        summary,
+        cwd: repoName,
+        origin_carrier: prov.originCarrier,
+        origin_context: prov.originContext ?? undefined,
+        woken: selection?.woken === true,
+      });
       await recordFleetRunHistory(host, {
         runId: 'rc-job-' + jobId,
         status: 'started',
@@ -1050,6 +1134,11 @@ async function executeRepoRun(
         score: selection?.score,
         requires,
         prefer,
+        originNode: prov.originNode,
+        originCarrier: prov.originCarrier,
+        originContext: prov.originContext ?? undefined,
+        woken: selection?.woken === true,
+        isBackgroundOrRepoJob: true,
       });
       return {
         ...response,
@@ -1076,6 +1165,11 @@ async function executeRepoRun(
       score: selection?.score,
       requires,
       prefer,
+      originNode: prov.originNode,
+      originCarrier: prov.originCarrier,
+      originContext: prov.originContext ?? undefined,
+      woken: selection?.woken === true,
+      isBackgroundOrRepoJob: true,
     });
     if (leaseSetup.lease) {
       leaseReleased = await releaseFleetLease(leaseSetup.lease);
@@ -1365,4 +1459,122 @@ export function remoteTools(hostIds: string[], preferTags: string[] = []) {
     tool('remote_write_file', '经由 SSH stdin 原子写入或追加远端文本。mode 是八进制权限。', false, true,
       { path: text, content: text, append: bool, mode: text }, ['host', 'path', 'content']),
   ];
+}
+
+/**
+ * Zero-SSH-storm live node probe (merges single `tailscale status --json` + millisecond LAN TCP connect)
+ * and publishes both `~/.local/state/opl-flow/fleet/live_probes.json` and `${stateRoot}/fleet-bridge-host.json`.
+ */
+export async function probeFleetNodesForBridge(stateRoot?: string): Promise<BridgeNodeSnapshot[]> {
+  const { hosts } = loadRegistry();
+  const entries = [...hosts.values()].sort((a, b) => {
+    const pa = typeof (a.metadata.priority ?? object(a.metadata.scheduling).priority) === 'number'
+      ? Number(a.metadata.priority ?? object(a.metadata.scheduling).priority) : 500;
+    const pb = typeof (b.metadata.priority ?? object(b.metadata.scheduling).priority) === 'number'
+      ? Number(b.metadata.priority ?? object(b.metadata.scheduling).priority) : 500;
+    return (pb - pa) || a.id.localeCompare(b.id);
+  });
+  const peers = entries.length ? await readTailscale() : null;
+  const nowIso = new Date().toISOString();
+  const liveProbesMap: Record<string, { online: boolean; channel: string | null; tailscale_online: boolean | null; probed_at: string }> = {};
+
+  // Read active leases if opl-fleet CLI is available
+  const leaseOwners = new Map<string, string>();
+  const executable = fleetExecutable();
+  if (executable) {
+    const res = await run(executable, [...fleetBaseArgs(), 'lease', 'show'], 4000, 65_536, undefined, {
+      ...commandEnv(), PYTHONDONTWRITEBYTECODE: '1',
+    }).catch(() => null);
+    if (res && res.code === 0) {
+      const parsed = parseObject(res.stdout.toString());
+      if (Array.isArray(parsed.leases)) {
+        for (const rawLease of parsed.leases) {
+          const l = object(rawLease);
+          const nid = string(l.node_id);
+          const owner = string(l.owner_task);
+          if (nid && owner && l.state === 'active') leaseOwners.set(nid, owner);
+        }
+      }
+    }
+  }
+
+  const snapshots: BridgeNodeSnapshot[] = await Promise.all(entries.map(async (host) => {
+    const summary = hostSummary(host);
+    const tsOnline = tailscaleOnline(host, peers);
+    let lanOnline = false;
+    const lanAddr = string(host.route.lan_host);
+    const rawPort = host.route.lan_probe_port ?? object(host.route.power_control).lan_probe_port;
+    const probePort = typeof rawPort === 'number' && Number.isInteger(rawPort) && rawPort > 0 && rawPort <= 65535 ? rawPort : 22;
+    if (!host.isLocal && lanAddr) {
+      lanOnline = await tcpProbe(lanAddr, probePort, 750);
+    }
+    const online = host.isLocal || lanOnline || tsOnline === true;
+    const channel = host.isLocal ? 'local' : lanOnline ? 'lan' : tsOnline === true ? 'tailscale_or_ssh' : null;
+    liveProbesMap[host.id] = {
+      online,
+      channel,
+      tailscale_online: tsOnline,
+      probed_at: nowIso,
+    };
+    const leaseOwner = leaseOwners.get(host.id) ?? null;
+    const wakeCapable = !host.isLocal && (host.powerKind === 'wol' || host.powerKind === 'gcp_instance');
+    const liveState: BridgeNodeSnapshot['live_state'] = leaseOwner
+      ? 'leased'
+      : host.isLocal || lanOnline
+        ? 'ready_lan'
+        : tsOnline === true
+          ? 'ready_tailscale'
+          : wakeCapable
+            ? 'sleeping_wakeable'
+            : 'offline';
+    return {
+      node_id: host.id,
+      display_name: summary.display_name,
+      site: summary.site,
+      network_tier: summary.network_tier,
+      live_state: liveState,
+      hardware_summary: summary.labels.slice(0, 3).join(' · ') || null,
+      active_lease_owner: leaseOwner,
+      wake_capable: wakeCapable,
+      sleep_capable: summary.sleep_configured,
+      is_local: host.isLocal,
+      priority: summary.priority ?? 500,
+    };
+  }));
+
+  const { stateRoot: explicitFleetState } = fleetPaths();
+  const resolvedFleetState = explicitFleetState || path.join(home(), '.local/state/opl-flow/fleet');
+  const liveProbesFile = entries.some((h) => h.source !== 'companion_config')
+    ? path.join(resolvedFleetState, 'live_probes.json')
+    : undefined;
+  writeFleetNodesToBridgeSnapshot(snapshots, liveProbesFile, liveProbesMap, stateRoot);
+  return snapshots;
+}
+
+/**
+ * Background reaper for started remote jobs (`remote_job_start` / `remote_repo_run(mode="job")`).
+ * Zero network traffic when no in-flight jobs exist.
+ */
+export async function reapInflightRemoteJobsOnce(stateRoot?: string): Promise<number> {
+  const jobs = readInflightRemoteJobs(stateRoot);
+  if (!jobs.length) return 0;
+  const { hosts } = loadRegistry();
+  let reaped = 0;
+  for (const item of jobs) {
+    const host = hosts.get(item.host_id);
+    if (!host) {
+      unregisterInflightRemoteJob(item.job_id, stateRoot);
+      continue;
+    }
+    try {
+      const raw = await workerJson(host, 'status', { id: item.job_id, tail: 1024 }, 12_000);
+      const finalized = await finalizeJobTerminalResponse(host, item.job_id, raw);
+      if (finalized.status !== 'running') {
+        reaped += 1;
+      }
+    } catch {
+      // Transient network hiccup; keep tracking until host responds or TTL expires.
+    }
+  }
+  return reaped;
 }

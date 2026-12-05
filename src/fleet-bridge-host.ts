@@ -1,0 +1,309 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+export interface BridgeDispatchRecord {
+  run_id: string;
+  origin_node: string;
+  origin_carrier: string;
+  origin_context: string | null;
+  executed_on: string;
+  route_channel: string | null;
+  command_summary: string;
+  status: 'started' | 'completed' | 'failed' | 'timed_out' | 'unknown';
+  started_at: string;
+  finished_at: string;
+  duration_ms: number;
+  exit_code: number | null;
+  woken: boolean;
+  fallback: boolean;
+}
+
+export interface BridgeNotificationEvent {
+  id: string;
+  category: 'opl.fleet.dispatch.started' | 'opl.fleet.dispatch.finished' | 'opl.fleet.power.fallback';
+  title: string;
+  subtitle?: string;
+  body: string;
+  created_at: string;
+}
+
+export interface InflightRemoteJobEntry {
+  job_id: string;
+  host_id: string;
+  started_at: string;
+  summary: string;
+  cwd?: string;
+  origin_carrier?: string;
+  origin_context?: string;
+  route_channel?: string | null;
+  woken?: boolean;
+}
+
+export interface BridgeNodeSnapshot {
+  node_id: string;
+  display_name: string;
+  site: string | null;
+  network_tier: string | null;
+  live_state: 'ready_lan' | 'ready_tailscale' | 'leased' | 'sleeping_wakeable' | 'drift' | 'offline';
+  hardware_summary: string | null;
+  active_lease_owner: string | null;
+  wake_capable: boolean;
+  sleep_capable: boolean;
+  is_local: boolean;
+  priority: number;
+}
+
+export interface FleetHostBridgeSnapshot {
+  schema: 'opl_fleet_host_bridge_snapshot.v1';
+  updated_at: string;
+  remote_running_jobs: number;
+  nodes: BridgeNodeSnapshot[];
+  recent_dispatches: BridgeDispatchRecord[];
+  notifications: BridgeNotificationEvent[];
+}
+
+function defaultStateRoot(): string {
+  return process.env.OPL_BRIDGE_STATE_DIR || '/tmp/opl-gemini-companion';
+}
+
+function atomicWritePrivateJson(targetPath: string, data: unknown): void {
+  const dir = path.dirname(targetPath);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const tmpPath = `${targetPath}.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
+  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), { mode: 0o600 });
+  try {
+    fs.chmodSync(tmpPath, 0o600);
+  } catch {
+    // ignore
+  }
+  fs.renameSync(tmpPath, targetPath);
+}
+
+function readJsonFile<T>(targetPath: string, fallback: T): T {
+  try {
+    return JSON.parse(fs.readFileSync(targetPath, 'utf8')) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+export function bridgeHostSnapshotPath(stateRoot = defaultStateRoot()): string {
+  return path.join(stateRoot, 'fleet-bridge-host.json');
+}
+
+export function inflightJobsPath(stateRoot = defaultStateRoot()): string {
+  return path.join(stateRoot, 'inflight-remote-jobs.json');
+}
+
+export function readFleetHostBridgeSnapshot(stateRoot = defaultStateRoot()): FleetHostBridgeSnapshot {
+  const empty: FleetHostBridgeSnapshot = {
+    schema: 'opl_fleet_host_bridge_snapshot.v1',
+    updated_at: new Date().toISOString(),
+    remote_running_jobs: 0,
+    nodes: [],
+    recent_dispatches: [],
+    notifications: [],
+  };
+  const loaded = readJsonFile<Partial<FleetHostBridgeSnapshot>>(bridgeHostSnapshotPath(stateRoot), empty);
+  return {
+    schema: 'opl_fleet_host_bridge_snapshot.v1',
+    updated_at: typeof loaded.updated_at === 'string' ? loaded.updated_at : empty.updated_at,
+    remote_running_jobs: typeof loaded.remote_running_jobs === 'number' ? loaded.remote_running_jobs : 0,
+    nodes: Array.isArray(loaded.nodes) ? loaded.nodes : [],
+    recent_dispatches: Array.isArray(loaded.recent_dispatches) ? loaded.recent_dispatches : [],
+    notifications: Array.isArray(loaded.notifications) ? loaded.notifications : [],
+  };
+}
+
+export function localNodeLabel(): string {
+  const raw = os.hostname().split('.')[0] || 'local-host';
+  return raw.replace(/[^A-Za-z0-9._-]/g, '-').slice(0, 64);
+}
+
+export function resolveOriginProvenance(args: Record<string, unknown>, fallbackContext?: string): {
+  originNode: string;
+  originCarrier: string;
+  originContext: string | null;
+} {
+  const rawCarrier = typeof args._origin_carrier === 'string' && args._origin_carrier.trim()
+    ? args._origin_carrier.trim()
+    : (process.env.OPL_ORIGIN_CARRIER || (process.env.CODEX_THREAD_ID ? 'codex' : process.env.GEMINI_WORKSPACE_DIR ? 'gemini' : 'mcp'));
+  const originCarrier = rawCarrier.replace(/[^A-Za-z0-9._-]/g, '-').slice(0, 32) || 'mcp';
+  const rawCtx = fallbackContext
+    || (typeof args.repo_name === 'string' ? path.basename(args.repo_name) : undefined)
+    || (typeof args.cwd === 'string' ? path.basename(args.cwd) : undefined)
+    || process.env.OPL_ORIGIN_CONTEXT;
+  const originContext = rawCtx
+    ? rawCtx.replace(/[^A-Za-z0-9._:@/-]/g, '-').slice(0, 80) || null
+    : null;
+  return {
+    originNode: localNodeLabel(),
+    originCarrier,
+    originContext,
+  };
+}
+
+export function recordBridgeDispatchAndNotify(
+  record: BridgeDispatchRecord,
+  opts: {
+    stateRoot?: string;
+    isBackgroundOrRepoJob?: boolean;
+    notifyWakeOrFallback?: string;
+  } = {},
+): void {
+  const stateRoot = opts.stateRoot || defaultStateRoot();
+  try {
+    const snap = readFleetHostBridgeSnapshot(stateRoot);
+    const filtered = snap.recent_dispatches.filter((item) => item.run_id !== record.run_id);
+    snap.recent_dispatches = [record, ...filtered].slice(0, 25);
+
+    const notifications = [...snap.notifications];
+    const originText = record.origin_context
+      ? `${record.origin_carrier}(${record.origin_context})`
+      : record.origin_carrier;
+
+    // Graded Notification Rules:
+    // L0: Short sync remote_exec (< 10_000ms) with no wake/fallback stays silent in notification center!
+    // L1: Wake/fallback, background/repo job start, long sync exec (>= 10_000ms), or terminal job completion/failure.
+    if (record.woken || opts.notifyWakeOrFallback) {
+      notifications.unshift({
+        id: `wake-${record.run_id}`,
+        category: 'opl.fleet.power.fallback',
+        title: record.woken ? '已自动唤醒算力节点' : '算力选机通道回退',
+        subtitle: `${originText} → ${record.executed_on}`,
+        body: opts.notifyWakeOrFallback || record.command_summary,
+        created_at: new Date().toISOString(),
+      });
+    }
+
+    if (record.status === 'started' && opts.isBackgroundOrRepoJob) {
+      notifications.unshift({
+        id: `start-${record.run_id}`,
+        category: 'opl.fleet.dispatch.started',
+        title: '舰队后台任务已投递',
+        subtitle: `${originText} → ${record.executed_on}`,
+        body: record.command_summary,
+        created_at: record.started_at,
+      });
+    } else if (record.status !== 'started' && (opts.isBackgroundOrRepoJob || record.duration_ms >= 10_000 || record.status === 'failed' || record.status === 'timed_out')) {
+      const ok = record.status === 'completed';
+      const sec = (record.duration_ms / 1000).toFixed(1);
+      notifications.unshift({
+        id: `done-${record.run_id}-${record.status}`,
+        category: 'opl.fleet.dispatch.finished',
+        title: ok ? '舰队任务已完成' : (record.status === 'timed_out' ? '舰队任务执行超时' : '舰队任务执行失败'),
+        subtitle: `${originText} → ${record.executed_on} (${sec}s)`,
+        body: record.command_summary,
+        created_at: record.finished_at,
+      });
+    }
+
+    // Deduplicate notification IDs and cap at 30
+    const seen = new Set<string>();
+    snap.notifications = notifications.filter((n) => {
+      if (seen.has(n.id)) return false;
+      seen.add(n.id);
+      return true;
+    }).slice(0, 30);
+
+    const inflight = readInflightRemoteJobs(stateRoot);
+    snap.remote_running_jobs = inflight.length;
+    snap.updated_at = new Date().toISOString();
+    atomicWritePrivateJson(bridgeHostSnapshotPath(stateRoot), snap);
+  } catch {
+    // Bridge telemetry must never fail a primary remote compute operation.
+  }
+}
+
+export function recordBridgeLeaseConflictNotification(
+  hostId: string,
+  summary: string,
+  stateRoot = defaultStateRoot(),
+): void {
+  try {
+    const snap = readFleetHostBridgeSnapshot(stateRoot);
+    const id = `lease-conflict-${hostId}-${Math.floor(Date.now() / 10_000)}`;
+    if (!snap.notifications.some((n) => n.id === id)) {
+      snap.notifications = [
+        {
+          id,
+          category: 'opl.fleet.power.fallback' as const,
+          title: '算力节点存在活动租约',
+          subtitle: hostId,
+          body: summary || '目标主机正在执行其他受保护租约任务，已拒绝并发占用。',
+          created_at: new Date().toISOString(),
+        },
+        ...snap.notifications,
+      ].slice(0, 30);
+      snap.updated_at = new Date().toISOString();
+      atomicWritePrivateJson(bridgeHostSnapshotPath(stateRoot), snap);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+// MARK: - In-Flight Remote Job Registry & Reaper
+
+export function readInflightRemoteJobs(stateRoot = defaultStateRoot()): InflightRemoteJobEntry[] {
+  const loaded = readJsonFile<{ jobs?: InflightRemoteJobEntry[] }>(inflightJobsPath(stateRoot), {});
+  return Array.isArray(loaded.jobs) ? loaded.jobs : [];
+}
+
+export function registerInflightRemoteJob(entry: InflightRemoteJobEntry, stateRoot = defaultStateRoot()): void {
+  try {
+    const current = readInflightRemoteJobs(stateRoot).filter((j) => j.job_id !== entry.job_id);
+    current.push(entry);
+    atomicWritePrivateJson(inflightJobsPath(stateRoot), { jobs: current });
+    const snap = readFleetHostBridgeSnapshot(stateRoot);
+    snap.remote_running_jobs = current.length;
+    snap.updated_at = new Date().toISOString();
+    atomicWritePrivateJson(bridgeHostSnapshotPath(stateRoot), snap);
+  } catch {
+    // ignore
+  }
+}
+
+export function unregisterInflightRemoteJob(jobId: string, stateRoot = defaultStateRoot()): InflightRemoteJobEntry | undefined {
+  try {
+    const current = readInflightRemoteJobs(stateRoot);
+    const matched = current.find((j) => j.job_id === jobId);
+    const remaining = current.filter((j) => j.job_id !== jobId);
+    if (remaining.length !== current.length) {
+      atomicWritePrivateJson(inflightJobsPath(stateRoot), { jobs: remaining });
+      const snap = readFleetHostBridgeSnapshot(stateRoot);
+      snap.remote_running_jobs = remaining.length;
+      snap.updated_at = new Date().toISOString();
+      atomicWritePrivateJson(bridgeHostSnapshotPath(stateRoot), snap);
+    }
+    return matched;
+  } catch {
+    return undefined;
+  }
+}
+
+export function writeFleetNodesToBridgeSnapshot(
+  nodes: BridgeNodeSnapshot[],
+  liveProbesFile: string | undefined,
+  liveProbesMap: Record<string, { online: boolean; channel: string | null; tailscale_online: boolean | null; probed_at: string }>,
+  stateRoot = defaultStateRoot(),
+): void {
+  try {
+    if (liveProbesFile) {
+      atomicWritePrivateJson(liveProbesFile, {
+        schema: 'opl_fleet_live_probes.v1',
+        updated_at: new Date().toISOString(),
+        nodes: liveProbesMap,
+      });
+    }
+    const snap = readFleetHostBridgeSnapshot(stateRoot);
+    snap.nodes = nodes;
+    snap.remote_running_jobs = readInflightRemoteJobs(stateRoot).length;
+    snap.updated_at = new Date().toISOString();
+    atomicWritePrivateJson(bridgeHostSnapshotPath(stateRoot), snap);
+  } catch {
+    // ignore
+  }
+}

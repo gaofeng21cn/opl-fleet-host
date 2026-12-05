@@ -1,7 +1,9 @@
 import AppKit
 import Foundation
+import OPLFleetBridgeKit
 import OPLMacMenuBarKit
 import ServiceManagement
+import SwiftUI
 
 struct DaemonMeta: Decodable, Sendable {
     let pid: Int?
@@ -18,6 +20,53 @@ struct JobMeta: Decodable, Sendable {
     let status: String?
     let workdir: String?
     let started_at: String?
+}
+
+struct DaemonBridgeNodeDTO: Decodable, Sendable {
+    let node_id: String
+    let display_name: String
+    let site: String?
+    let network_tier: String?
+    let live_state: String
+    let hardware_summary: String?
+    let active_lease_owner: String?
+    let wake_capable: Bool
+    let sleep_capable: Bool
+    let is_local: Bool
+    let priority: Int?
+}
+
+struct DaemonBridgeDispatchDTO: Decodable, Sendable {
+    let run_id: String
+    let origin_node: String?
+    let origin_carrier: String?
+    let origin_context: String?
+    let executed_on: String
+    let route_channel: String?
+    let command_summary: String
+    let status: String
+    let started_at: String
+    let finished_at: String?
+    let duration_ms: Int?
+    let exit_code: Int?
+    let woken: Bool?
+    let fallback: Bool?
+}
+
+struct DaemonBridgeNotificationDTO: Decodable, Sendable {
+    let id: String
+    let category: String
+    let title: String
+    let subtitle: String?
+    let body: String
+    let created_at: String
+}
+
+struct DaemonFleetBridgeDTO: Decodable, Sendable {
+    let remote_running_jobs: Int?
+    let nodes: [DaemonBridgeNodeDTO]?
+    let recent_dispatches: [DaemonBridgeDispatchDTO]?
+    let notifications: [DaemonBridgeNotificationDTO]?
 }
 
 enum DesktopDriverState: Sendable {
@@ -48,6 +97,7 @@ struct StatusSnapshot: Sendable {
     let desktopDriver: DesktopDriverState
     let runningCount: Int
     let recentJobs: [JobMeta]
+    let fleetBridge: DaemonFleetBridgeDTO?
     let lastError: String?
 
     static let empty = StatusSnapshot(
@@ -58,6 +108,7 @@ struct StatusSnapshot: Sendable {
         desktopDriver: .missing,
         runningCount: 0,
         recentJobs: [],
+        fleetBridge: nil,
         lastError: nil
     )
 }
@@ -69,9 +120,59 @@ private enum DaemonPrepResult: Sendable {
 }
 
 @MainActor
+final class BridgePopoverViewModel: ObservableObject {
+    @Published var bridgeState: FleetBridgeState
+    @Published var selectedTab: FleetBridgeTab = .fleet
+    @Published var snapshot: StatusSnapshot = .empty
+    @Published var notificationsEnabled: Bool
+
+    init() {
+        let initial = FleetBridgeElection.evaluate(selfSlot: .host, cooperationEnabled: true, slots: [:])
+        self.bridgeState = initial
+        self.notificationsEnabled = FleetBridgeNotificationRouter.shared.notificationsEnabled
+    }
+}
+
+private struct HostExtraDiagnosticsView: View {
+    let snapshot: StatusSnapshot
+    let isRestarting: Bool
+    let onRestart: () -> Void
+    let onStop: () -> Void
+    let onOpenFda: () -> Void
+    let onToggleLogin: () -> Void
+    let onOpenLogs: () -> Void
+    let onCopyPaths: (String) -> Void
+
+    var body: some View {
+        Button(snapshot.alive ? "重启宿主守护服务" : "启动宿主守护服务", action: onRestart)
+            .disabled(isRestarting)
+        if snapshot.alive {
+            Button("停止宿主守护服务", action: onStop)
+                .disabled(isRestarting)
+        }
+        Divider()
+        Button(
+            snapshot.fdaGranted ? "✓ 完全磁盘访问：已授权" : "⚠ 授予完全磁盘访问权限…",
+            action: onOpenFda
+        )
+        Button("切换开机自动启动", action: onToggleLogin)
+        Divider()
+        Button("复制 Desktop Control MCP 路径") { onCopyPaths("desktop") }
+        Button("复制 Agent Runner MCP 路径") { onCopyPaths("runner") }
+        Button("复制 Remote Compute MCP 路径") { onCopyPaths("remote") }
+        Divider()
+        Button("查看守护进程日志", action: onOpenLogs)
+    }
+}
+
+@MainActor
 final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem?
-    private let statusMenu = NSMenu()
+    private let popover = NSPopover()
+    private let contextMenu = NSMenu()
+    private let viewModel = BridgePopoverViewModel()
+    private let bridgeBus = FleetBridgeBus()
+
     private var timer: Timer?
     private var hostedDaemon: Process?
     private var hostedDaemonPid: Int32?
@@ -82,12 +183,23 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
     private var isRestarting = false
     private var lastStartError: String?
     private var latestSnapshot: StatusSnapshot = .empty
+    private var initialNotificationSeedDone = false
+    private var seenNotificationIds: Set<String> = []
 
     private let updater: AppUpdater
     private let stateDir: String
     private let runtimeLocation: RuntimeLocation
     private let allowedRoots: String
     private let launchAgentLabel = "com.opl.agent-daemon"
+
+    private var cooperationEnabled: Bool {
+        get {
+            UserDefaults.standard.object(forKey: FleetBridgeElection.cooperationDefaultsKey) as? Bool ?? true
+        }
+        set {
+            UserDefaults.standard.set(newValue, forKey: FleetBridgeElection.cooperationDefaultsKey)
+        }
+    }
 
     override init() {
         let env = ProcessInfo.processInfo.environment
@@ -99,7 +211,7 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         super.init()
         self.updater.onStateChange = { [weak self] in
             guard let self else { return }
-            self.updateStatusButton(self.latestSnapshot)
+            self.updateStatusButton()
         }
     }
 
@@ -131,13 +243,21 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
-        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        item.menu = statusMenu
-        statusMenu.delegate = self
-        statusItem = item
-        updateStatusButton(latestSnapshot)
+        FleetBridgeNotificationRouter.shared.requestAuthorizationIfNeeded()
 
-        // Maintain space-free ~/.local/bin symlinks for GUI clients (e.g. Gemini for Mac Connectors)
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        if let button = item.button {
+            button.target = self
+            button.action = #selector(statusItemClicked(_:))
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        }
+        contextMenu.delegate = self
+        statusItem = item
+
+        configurePopover()
+        updateStatusButton()
+
+        // Maintain space-free ~/.local/bin symlinks for all MCP clients (100% backward compatible)
         ensureSpaceFreeMcpSymlinks()
 
         // Start App-hosted daemon so child agents inherit this .app's TCC permissions
@@ -151,10 +271,70 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         }
     }
 
+    private func configurePopover() {
+        popover.behavior = .transient
+        popover.animates = true
+        let rootView = PopoverContainerView(
+            viewModel: viewModel,
+            updater: updater,
+            onSendAction: { [weak self] cmd in self?.handleBridgeCommand(cmd) },
+            onToggleCooperation: { [weak self] enabled in
+                self?.cooperationEnabled = enabled
+                self?.refreshStatusAsync(checkFdaPrompt: false)
+            },
+            onToggleNotifications: { [weak self] enabled in
+                FleetBridgeNotificationRouter.shared.notificationsEnabled = enabled
+                self?.viewModel.notificationsEnabled = enabled
+            },
+            onRefresh: { [weak self] in self?.refreshStatusAsync(checkFdaPrompt: false) },
+            onRestart: { [weak self] in self?.restartDaemon() },
+            onStop: { [weak self] in self?.stopDaemon() },
+            onOpenFda: { [weak self] in self?.openFullDiskAccessGuide() },
+            onToggleLogin: { [weak self] in self?.toggleLaunchAtLogin() },
+            onOpenLogs: { [weak self] in self?.openLogs() },
+            onCopyPath: { [weak self] kind in
+                switch kind {
+                case "desktop": self?.copyDesktopMcpPath()
+                case "runner": self?.copyRunnerMcpPath()
+                default: self?.copyRemoteComputeMcpPath()
+                }
+            },
+            onQuit: { [weak self] in self?.quitApp() }
+        )
+        popover.contentViewController = NSHostingController(rootView: rootView)
+    }
+
+    @objc private func statusItemClicked(_ sender: AnyObject?) {
+        guard let event = NSApp.currentEvent else {
+            togglePopover()
+            return
+        }
+        if event.type == .rightMouseUp || event.modifierFlags.contains(.control) {
+            popover.performClose(nil)
+            rebuildContextMenu(contextMenu, snapshot: latestSnapshot)
+            statusItem?.menu = contextMenu
+            statusItem?.button?.performClick(nil)
+            statusItem?.menu = nil
+        } else {
+            togglePopover()
+        }
+    }
+
+    private func togglePopover() {
+        if popover.isShown {
+            popover.performClose(nil)
+        } else if let button = statusItem?.button {
+            refreshStatusAsync(checkFdaPrompt: false)
+            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+            NSApp.activate(ignoringOtherApps: true)
+        }
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         intentionalStop = true
         timer?.invalidate()
         timer = nil
+        bridgeBus.removeSlot(.host)
         if let proc = hostedDaemon, proc.isRunning {
             proc.terminate()
             let deadline = Date().addingTimeInterval(0.8)
@@ -169,10 +349,56 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         hostedDaemonPid = nil
     }
 
-    func menuWillOpen(_ menu: NSMenu) {
-        rebuildMenu(menu, snapshot: latestSnapshot)
-        refreshStatusAsync(checkFdaPrompt: false)
+    private func handleBridgeCommand(_ command: FleetBridgeActionCommand) {
+        if command.targetSlot != .host {
+            try? bridgeBus.enqueueAction(command)
+            // Fallback direct app launch if the target companion isn't currently running
+            if command.action == "open_gateway_window" {
+                launchInstalledApp(named: ["OPL Gateway Companion.app", "CodexModelManager.app"])
+            } else if command.action == "open_opl_app" {
+                launchInstalledApp(named: ["One Person Lab.app"])
+            } else if command.action == "open_link_pairing" {
+                launchInstalledApp(named: ["OPL Fleet Link.app", "OPL Link.app"])
+            }
+            return
+        }
+
+        switch command.action {
+        case "wake_node":
+            if let nodeId = command.arguments["node_id"], !nodeId.isEmpty {
+                let safe = nodeId.replacingOccurrences(of: "[^A-Za-z0-9._-]", with: "", options: .regularExpression)
+                runShell("\"\(NSHomeDirectory())/.local/bin/opl-fleet\" power wake \"\(safe)\" --wait 0 --json >/dev/null 2>&1 &")
+            }
+        case "sleep_node":
+            if let nodeId = command.arguments["node_id"], !nodeId.isEmpty {
+                let safe = nodeId.replacingOccurrences(of: "[^A-Za-z0-9._-]", with: "", options: .regularExpression)
+                runShell("\"\(NSHomeDirectory())/.local/bin/opl-fleet\" power sleep \"\(safe)\" --json >/dev/null 2>&1 &")
+            }
+        case "open_flow_dashboard":
+            launchInstalledApp(named: ["One Person Lab.app"])
+        default:
+            break
+        }
     }
+
+    private func launchInstalledApp(named candidates: [String]) {
+        let searchRoots = ["/Applications", "\(NSHomeDirectory())/Applications"]
+        let fm = FileManager.default
+        for name in candidates {
+            for root in searchRoots {
+                let path = "\(root)/\(name)"
+                if fm.fileExists(atPath: path) {
+                    NSWorkspace.shared.openApplication(
+                        at: URL(fileURLWithPath: path),
+                        configuration: NSWorkspace.OpenConfiguration()
+                    )
+                    return
+                }
+            }
+        }
+    }
+
+    // MARK: - Daemon Supervision & Snapshot Collection
 
     nonisolated private static func probeNodeVersion(_ path: String) -> (major: Int, minor: Int)? {
         let proc = Process()
@@ -252,6 +478,12 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
             return (nil, false)
         }
         return (meta, isPidAlive(pid))
+    }
+
+    nonisolated private static func loadFleetBridgeDTO(stateDir: String) -> DaemonFleetBridgeDTO? {
+        let url = URL(fileURLWithPath: "\(stateDir)/fleet-bridge-host.json")
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(DaemonFleetBridgeDTO.self, from: data)
     }
 
     nonisolated private static func hasFullDiskAccess() -> Bool {
@@ -559,6 +791,7 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         let fdaGranted = hasFullDiskAccess()
         let desktopDriver = detectDesktopDriver()
         let (runningCount, recentJobs) = loadRecentJobs(stateDir: stateDir)
+        let fleetBridge = loadFleetBridgeDTO(stateDir: stateDir)
         return StatusSnapshot(
             meta: meta,
             alive: alive,
@@ -567,8 +800,79 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
             desktopDriver: desktopDriver,
             runningCount: runningCount,
             recentJobs: recentJobs,
+            fleetBridge: fleetBridge,
             lastError: alive ? nil : errSnapshot
         )
+    }
+
+    private func buildHostSlotPayload(from snapshot: StatusSnapshot) -> FleetHostSlotPayload {
+        let dto = snapshot.fleetBridge
+        let nodes: [FleetBridgeNodeItem] = (dto?.nodes ?? []).map { item in
+            FleetBridgeNodeItem(
+                nodeId: item.node_id,
+                displayName: item.display_name,
+                site: item.site,
+                networkTier: item.network_tier,
+                liveState: FleetNodeLiveState(rawValue: item.live_state) ?? .offline,
+                hardwareSummary: item.hardware_summary,
+                activeLeaseOwner: item.active_lease_owner,
+                wakeCapable: item.wake_capable,
+                sleepCapable: item.sleep_capable,
+                isLocal: item.is_local,
+                priority: item.priority ?? 500
+            )
+        }
+        let dispatches: [FleetBridgeDispatchItem] = (dto?.recent_dispatches ?? []).map { d in
+            FleetBridgeDispatchItem(
+                runId: d.run_id,
+                originNode: d.origin_node,
+                originCarrier: d.origin_carrier,
+                originContext: d.origin_context,
+                executedOn: d.executed_on,
+                routeChannel: d.route_channel,
+                commandSummary: d.command_summary,
+                status: FleetDispatchStatus(rawValue: d.status) ?? .unknown,
+                startedAt: d.started_at,
+                finishedAt: d.finished_at,
+                durationMs: d.duration_ms,
+                exitCode: d.exit_code,
+                woken: d.woken ?? false,
+                fallback: d.fallback ?? false
+            )
+        }
+        let warnFda = !snapshot.fdaGranted ? "建议为 OPL Fleet Host 授予完全磁盘访问权限" : nil
+        return FleetHostSlotPayload(
+            daemonAlive: snapshot.alive,
+            daemonVersion: snapshot.meta?.version,
+            fdaGranted: snapshot.fdaGranted,
+            localRunningJobs: snapshot.runningCount,
+            remoteRunningJobs: dto?.remote_running_jobs ?? 0,
+            nodes: nodes,
+            recentDispatches: dispatches,
+            lastError: snapshot.lastError ?? warnFda
+        )
+    }
+
+    private func deliverPendingDaemonNotifications(_ dto: DaemonFleetBridgeDTO?) {
+        let items = dto?.notifications ?? []
+        if !initialNotificationSeedDone {
+            initialNotificationSeedDone = true
+            for n in items {
+                seenNotificationIds.insert(n.id)
+            }
+            return
+        }
+        for n in items.reversed() where !seenNotificationIds.contains(n.id) {
+            seenNotificationIds.insert(n.id)
+            let cat = FleetNotificationCategory(rawValue: n.category) ?? .dispatchFinished
+            FleetBridgeNotificationRouter.shared.post(
+                dedupKey: n.id,
+                category: cat,
+                title: n.title,
+                subtitle: n.subtitle,
+                body: n.body
+            )
+        }
     }
 
     private func refreshStatusAsync(checkFdaPrompt: Bool) {
@@ -586,7 +890,34 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
             }.value
             guard let self else { return }
             self.latestSnapshot = snapshot
-            self.updateStatusButton(snapshot)
+            self.viewModel.snapshot = snapshot
+
+            // 1. Drain any cross-slot actions sent to .host
+            for action in self.bridgeBus.drainActions(for: .host) {
+                self.handleBridgeCommand(action)
+            }
+
+            // 2. Publish .host slot to the shared Fleet Bridge bus
+            let hostPayload = self.buildHostSlotPayload(from: snapshot)
+            try? self.bridgeBus.publishSlot(
+                FleetBridgeSlotEnvelope(
+                    slotId: .host,
+                    appName: "OPL Fleet Host",
+                    host: hostPayload
+                )
+            )
+
+            // 3. Evaluate single-icon election & unified strip across all active Fleet slots
+            let activeSlots = self.bridgeBus.readActiveSlots()
+            let evaluated = FleetBridgeElection.evaluate(
+                selfSlot: .host,
+                cooperationEnabled: self.cooperationEnabled,
+                slots: activeSlots
+            )
+            self.viewModel.bridgeState = evaluated
+            self.deliverPendingDaemonNotifications(snapshot.fleetBridge)
+            self.updateStatusButton()
+
             if checkFdaPrompt && !snapshot.fdaGranted && !self.promptedFdaThisSession {
                 self.promptedFdaThisSession = true
                 self.promptForFullDiskAccess(interactive: false)
@@ -594,241 +925,64 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         }
     }
 
-    private func updateStatusButton(_ snapshot: StatusSnapshot) {
-        guard let button = statusItem?.button else { return }
-        let symbolName: String
-        if !snapshot.alive {
-            symbolName = "bolt.slash.circle"
-        } else if snapshot.runningCount > 0 {
-            symbolName = "arrow.triangle.2.circlepath.circle.fill"
-        } else if !snapshot.fdaGranted {
-            symbolName = "exclamationmark.shield"
-        } else {
-            symbolName = "sparkles"
-        }
-        if let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: "OPL Fleet Host") {
+    private func updateStatusButton() {
+        guard let item = statusItem, let button = item.button else { return }
+        let state = viewModel.bridgeState
+        item.isVisible = state.shouldShowStatusItem
+
+        let symbolName = state.hasAttentionWarning ? "exclamationmark.triangle" : state.statusSymbolName
+        if let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: "OPL Fleet Bridge") {
             img.isTemplate = true
             button.image = OPLMenuBarUpdateBadge.badgedImage(
                 base: img,
                 hasUpdate: updater.hasAvailableUpdate
             )
         }
-        button.title = snapshot.runningCount > 0 ? " \(snapshot.runningCount)" : ""
+        button.title = state.stripText.isEmpty ? "" : " \(state.stripText)"
 
-        let baseTooltip: String
-        if let err = snapshot.lastError, !snapshot.alive {
-            baseTooltip = "OPL Fleet Host · \(err)"
-        } else {
-            baseTooltip = snapshot.alive
-                ? "OPL Fleet Host · 运行中\(snapshot.runningCount > 0 ? "（\(snapshot.runningCount) 个活跃任务）" : "")"
-                : "OPL Fleet Host · 已停止"
-        }
+        let titlePrefix = state.isUnifiedBridgeMode ? "OPL Fleet Bridge" : "OPL Fleet Host"
+        let baseTooltip = latestSnapshot.alive
+            ? "\(titlePrefix) · 运行中\(state.stripText.isEmpty ? "" : "（\(state.stripText)）")"
+            : "\(titlePrefix) · 守护服务已停止"
         button.toolTip = updater.tooltip(base: baseTooltip)
     }
 
-    private func rebuildMenu(_ menu: NSMenu, snapshot: StatusSnapshot) {
+    private func rebuildContextMenu(_ menu: NSMenu, snapshot: StatusSnapshot) {
         menu.removeAllItems()
-
-        let statusTitle: String
-        if snapshot.alive {
-            statusTitle = snapshot.runningCount > 0
-                ? "● 后台服务运行中（\(snapshot.runningCount) 个任务）"
-                : "● 后台服务运行中"
-        } else {
-            statusTitle = "○ 后台服务已停止"
-        }
-        let statusRow = NSMenuItem(title: statusTitle, action: nil, keyEquivalent: "")
-        statusRow.isEnabled = false
-        menu.addItem(statusRow)
-
-        if let err = snapshot.lastError, !snapshot.alive {
-            let errRow = NSMenuItem(title: "⚠ \(err)", action: nil, keyEquivalent: "")
-            errRow.isEnabled = false
-            menu.addItem(errRow)
-        }
-
-        if let updateLabel = updater.availableUpdateDisplayLabel {
-            let updateBanner = NSMenuItem(
-                title: "发现新版本 \(updateLabel) — 立即更新…",
-                action: #selector(checkForUpdatesAction),
-                keyEquivalent: ""
-            )
-            updateBanner.target = self
-            updateBanner.image = OPLMenuBarUpdateBadge.dotImage(diameter: 6)
-            menu.addItem(updateBanner)
-        }
-
-        if !snapshot.fdaGranted {
-            let warnItem = NSMenuItem(
-                title: "⚠ 授予完全磁盘访问权限...",
-                action: #selector(openFullDiskAccessGuide),
-                keyEquivalent: ""
-            )
-            warnItem.target = self
-            menu.addItem(warnItem)
-        }
-
+        let openItem = NSMenuItem(title: "打开舰桥总控面板", action: #selector(openPopoverFromMenu), keyEquivalent: "")
+        openItem.target = self
+        menu.addItem(openItem)
         menu.addItem(NSMenuItem.separator())
 
-        if !snapshot.recentJobs.isEmpty {
-            let jobsParent = NSMenuItem(title: "最近任务（\(snapshot.recentJobs.count)）", action: nil, keyEquivalent: "")
-            let jobsMenu = NSMenu()
-            for job in snapshot.recentJobs {
-                let backend = job.backend ?? "agent"
-                let status = job.status ?? "unknown"
-                let folder = URL(fileURLWithPath: job.workdir ?? "").lastPathComponent
-                let item = NSMenuItem(title: "[\(status)] \(backend) · \(folder)", action: nil, keyEquivalent: "")
-                item.isEnabled = false
-                jobsMenu.addItem(item)
-            }
-            jobsParent.submenu = jobsMenu
-            menu.addItem(jobsParent)
-            menu.addItem(NSMenuItem.separator())
-        }
-
         let startItem = NSMenuItem(
-            title: snapshot.alive ? "重启服务" : "启动服务",
+            title: snapshot.alive ? "重启宿主守护服务" : "启动宿主守护服务",
             action: #selector(restartDaemon),
             keyEquivalent: "r"
         )
         startItem.target = self
-        startItem.isEnabled = !isRestarting
         menu.addItem(startItem)
-
-        if snapshot.alive {
-            let stopItem = NSMenuItem(title: "停止服务", action: #selector(stopDaemon), keyEquivalent: "")
-            stopItem.target = self
-            stopItem.isEnabled = !isRestarting
-            menu.addItem(stopItem)
-        }
-
-        OPLStatusMenuUpdateHelper.addUpdateItems(
-            to: menu,
-            updater: updater,
-            target: self,
-            action: #selector(checkForUpdatesAction),
-            includeBannerItem: false
-        )
-
-        menu.addItem(NSMenuItem.separator())
-
-        let diagParent = NSMenuItem(title: "权限与诊断", action: nil, keyEquivalent: "")
-        let diagMenu = NSMenu()
-
-        let fdaSubItem = NSMenuItem(
-            title: snapshot.fdaGranted ? "✓ 完全磁盘访问：已授权" : "⚠ 完全磁盘访问：未授权（点此设置）",
-            action: snapshot.fdaGranted ? #selector(openFullDiskAccessSettingsDirect) : #selector(openFullDiskAccessGuide),
-            keyEquivalent: ""
-        )
-        fdaSubItem.target = self
-        diagMenu.addItem(fdaSubItem)
-
-        if #available(macOS 13.0, *) {
-            let loginTitle: String
-            switch SMAppService.mainApp.status {
-            case .enabled:
-                loginTitle = "✓ 开机自动启动：已启用（点击关闭）"
-            case .requiresApproval:
-                loginTitle = "⚠ 开机自动启动：需系统设置批准..."
-            default:
-                loginTitle = "○ 开机自动启动：未启用（点击开启）"
-            }
-            let loginItem = NSMenuItem(title: loginTitle, action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
-            loginItem.target = self
-            diagMenu.addItem(loginItem)
-        }
-
-        let autoCheckItem = NSMenuItem(
-            title: "自动检查更新（Sparkle）",
-            action: #selector(toggleAutomaticUpdateChecks),
-            keyEquivalent: ""
-        )
-        autoCheckItem.target = self
-        autoCheckItem.state = updater.automaticallyChecksForUpdates ? .on : .off
-        autoCheckItem.isEnabled = updater.isConfigured
-        diagMenu.addItem(autoCheckItem)
-
-        switch snapshot.desktopDriver {
-        case .cuaDriver:
-            let cuaItem = NSMenuItem(title: "桌面操控权限（Cua Driver）", action: #selector(grantCuaPermissions), keyEquivalent: "")
-            cuaItem.target = self
-            diagMenu.addItem(cuaItem)
-        case .custom, .dshFallback, .missing:
-            let accItem = NSMenuItem(title: "打开系统「辅助功能」设置", action: #selector(openAccessibilitySettings), keyEquivalent: "")
-            accItem.target = self
-            diagMenu.addItem(accItem)
-        }
-
-        diagMenu.addItem(NSMenuItem.separator())
-
-        let copyDesktopItem = NSMenuItem(
-            title: "复制 Desktop Control MCP 路径",
-            action: #selector(copyDesktopMcpPath),
-            keyEquivalent: ""
-        )
-        copyDesktopItem.target = self
-        diagMenu.addItem(copyDesktopItem)
-
-        let copyRunnerItem = NSMenuItem(
-            title: "复制 Agent Runner MCP 路径",
-            action: #selector(copyRunnerMcpPath),
-            keyEquivalent: ""
-        )
-        copyRunnerItem.target = self
-        diagMenu.addItem(copyRunnerItem)
-
-        let copyRemoteComputeItem = NSMenuItem(
-            title: "复制 Remote Compute MCP 路径",
-            action: #selector(copyRemoteComputeMcpPath),
-            keyEquivalent: ""
-        )
-        copyRemoteComputeItem.target = self
-        diagMenu.addItem(copyRemoteComputeItem)
-
-        diagMenu.addItem(NSMenuItem.separator())
-
-        let hostLabel = snapshot.isAppHosted ? "App 托管" : "外部进程"
-        let pidLabel = snapshot.alive
-            ? "v\(snapshot.meta?.version ?? "0.2.0") · \(hostLabel) · PID \(snapshot.meta?.pid ?? 0)"
-            : "未运行"
-        let desktopLabel: String
-        switch snapshot.desktopDriver {
-        case .custom: desktopLabel = "自定义 MCP"
-        case .cuaDriver: desktopLabel = "Cua Driver"
-        case .dshFallback: desktopLabel = "DSH (fallback)"
-        case .missing: desktopLabel = "未安装"
-        }
-        let infoLines = [
-            "服务状态：\(pidLabel)",
-            "允许目录：\(snapshot.meta?.allowed_roots ?? allowedRoots)",
-            "运行目录（\(runtimeLocation.source.rawValue)）：\(runtimeLocation.path)",
-            "桌面驱动：\(desktopLabel)",
-            "自动更新：\(updater.isConfigured ? "Sparkle 2 (Appcast)" : "未启用")",
-        ]
-        for line in infoLines {
-            let row = NSMenuItem(title: line, action: nil, keyEquivalent: "")
-            row.isEnabled = false
-            diagMenu.addItem(row)
-        }
-
-        diagMenu.addItem(NSMenuItem.separator())
 
         let logItem = NSMenuItem(title: "查看运行日志", action: #selector(openLogs), keyEquivalent: "l")
         logItem.target = self
-        diagMenu.addItem(logItem)
+        menu.addItem(logItem)
 
-        let refreshItem = NSMenuItem(title: "刷新状态", action: #selector(refreshStatusAction), keyEquivalent: "")
-        refreshItem.target = self
-        diagMenu.addItem(refreshItem)
-
-        diagParent.submenu = diagMenu
-        menu.addItem(diagParent)
+        let updateItem = NSMenuItem(title: "检查更新…", action: #selector(checkForUpdatesFromMenu), keyEquivalent: "u")
+        updateItem.target = self
+        updateItem.isEnabled = updater.canCheckForUpdates
+        menu.addItem(updateItem)
 
         menu.addItem(NSMenuItem.separator())
-
         let quitItem = NSMenuItem(title: "退出 OPL Fleet Host", action: #selector(quitApp), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
+    }
+
+    @objc private func checkForUpdatesFromMenu() {
+        updater.checkForUpdates()
+    }
+
+    @objc private func openPopoverFromMenu() {
+        togglePopover()
     }
 
     private func runShell(_ command: String) {
@@ -840,14 +994,6 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
             try? await Task.sleep(nanoseconds: 1_200_000_000)
             self?.refreshStatusAsync(checkFdaPrompt: false)
         }
-    }
-
-    @objc private func checkForUpdatesAction() {
-        updater.checkForUpdates()
-    }
-
-    @objc private func toggleAutomaticUpdateChecks() {
-        updater.automaticallyChecksForUpdates.toggle()
     }
 
     private func ensureSpaceFreeMcpSymlinks() {
@@ -897,10 +1043,6 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         NSPasteboard.general.setString(path, forType: .string)
     }
 
-    @objc private func refreshStatusAction() {
-        refreshStatusAsync(checkFdaPrompt: false)
-    }
-
     @objc private func restartDaemon() {
         guard !isRestarting else { return }
         isRestarting = true
@@ -945,12 +1087,6 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         promptForFullDiskAccess(interactive: true)
     }
 
-    @objc private func openFullDiskAccessSettingsDirect() {
-        let fdaUrl = URL(string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_AllFiles")
-            ?? URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")!
-        NSWorkspace.shared.open(fdaUrl)
-    }
-
     private func promptForFullDiskAccess(interactive: Bool) {
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
@@ -959,12 +1095,9 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
             ? "已获得完全磁盘访问权限"
             : "建议为 OPL Fleet Host 授予「完全磁盘访问权限」"
         alert.informativeText = """
-        OPL Fleet Host 直接托管后台守护进程（opl-agent-daemon），其派生的 Codex / Claude Code / Antigravity / Git 等本机 CLI 会自动继承本 App 的磁盘权限，并受目录白名单（\(allowedRoots)）保护。
+        OPL Fleet Host（原 Gemini Companion）托管宿主机执行守护进程（opl-agent-daemon），其派生的 Codex / Claude Code / Antigravity / Remote Compute 等工具会自动继承磁盘权限，并受目录白名单（\(allowedRoots)）保护。
 
-        由于 macOS 系统限制，完全磁盘访问权限需在系统设置中手动添加一次：
-        1. 点击「打开完全磁盘访问设置」（如系统设置停在旧页面，请在左侧点「隐私与安全性」→ 右侧点「完全磁盘访问权限」）；
-        2. 点击列表左下角的「+」号，在「应用程序」中选择「OPL Fleet Host」并打开（或点「在访达中显示 App」直接拖入列表）；
-        3. 开启开关后，点菜单栏里的「重启服务」即可生效。
+        请在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」中添加本应用并开启开关，随后点击面板菜单中的「重启宿主守护服务」即可生效。
         """
         alert.addButton(withTitle: "打开完全磁盘访问设置")
         alert.addButton(withTitle: "在访达中显示 App")
@@ -981,18 +1114,6 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         }
     }
 
-    @objc private func grantCuaPermissions() {
-        if case .cuaDriver(let path) = latestSnapshot.desktopDriver {
-            runShell("\"\(path)\" permissions grant")
-        }
-    }
-
-    @objc private func openAccessibilitySettings() {
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
-            NSWorkspace.shared.open(url)
-        }
-    }
-
     @objc private func openLogs() {
         let logFile = "\(stateDir)/daemon.err.log"
         if FileManager.default.fileExists(atPath: logFile) {
@@ -1004,5 +1125,47 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
 
     @objc private func quitApp() {
         NSApp.terminate(nil)
+    }
+}
+
+private struct PopoverContainerView: View {
+    @ObservedObject var viewModel: BridgePopoverViewModel
+    @ObservedObject var updater: AppUpdater
+    let onSendAction: (FleetBridgeActionCommand) -> Void
+    let onToggleCooperation: (Bool) -> Void
+    let onToggleNotifications: (Bool) -> Void
+    let onRefresh: () -> Void
+    let onRestart: () -> Void
+    let onStop: () -> Void
+    let onOpenFda: () -> Void
+    let onToggleLogin: () -> Void
+    let onOpenLogs: () -> Void
+    let onCopyPath: (String) -> Void
+    let onQuit: () -> Void
+
+    var body: some View {
+        FleetBridgeUnifiedPopover(
+            state: viewModel.bridgeState,
+            selectedTab: $viewModel.selectedTab,
+            updater: updater,
+            appName: "OPL Fleet Host",
+            notificationsEnabled: viewModel.notificationsEnabled,
+            onSendAction: onSendAction,
+            onToggleCooperation: onToggleCooperation,
+            onToggleNotifications: onToggleNotifications,
+            onRefresh: onRefresh,
+            onQuit: onQuit
+        ) {
+            HostExtraDiagnosticsView(
+                snapshot: viewModel.snapshot,
+                isRestarting: false,
+                onRestart: onRestart,
+                onStop: onStop,
+                onOpenFda: onOpenFda,
+                onToggleLogin: onToggleLogin,
+                onOpenLogs: onOpenLogs,
+                onCopyPaths: onCopyPath
+            )
+        }
     }
 }
