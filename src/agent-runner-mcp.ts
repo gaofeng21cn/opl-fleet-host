@@ -19,7 +19,7 @@ interface McpToolResult {
 
 const SERVER_INFO = {
   name: 'opl-agent-runner',
-  version: '0.3.1',
+  version: '0.3.3',
 };
 
 const SUPPORTED_PROTOCOL_VERSION = '2024-11-05';

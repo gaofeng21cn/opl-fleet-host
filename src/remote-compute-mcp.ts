@@ -3,7 +3,7 @@ import { requestDaemon } from './daemon-client.ts';
 import { executeRemoteComputeTool, remoteToolTimeout, remoteTools } from './remote-compute.ts';
 
 type Fields = Record<string, unknown>;
-const serverInfo = { name: 'opl-remote-compute', version: '0.3.1' };
+const serverInfo = { name: 'opl-remote-compute', version: '0.3.3' };
 let initializedClientCarrier: string | undefined;
 
 function normalizeCarrierName(raw: unknown): string | undefined {
