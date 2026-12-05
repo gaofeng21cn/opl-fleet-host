@@ -7,7 +7,7 @@ enum AppUpdateConfiguration {
     static let automaticChecksKey = "SUEnableAutomaticChecks"
     static let scheduledCheckIntervalKey = "SUScheduledCheckInterval"
     static let canonicalFeedURL =
-        "https://github.com/gaofeng21cn/opl-gemini-companion/releases/latest/download/appcast.xml"
+        "https://github.com/gaofeng21cn/opl-fleet-host/releases/latest/download/appcast.xml"
     static let canonicalPublicEDKey = "ld+WYSRTi+JAP18oQRPbtCXZRB4EwzWF1Qy80W0blFo="
     static let scheduledCheckIntervalSeconds = 6 * 60 * 60
 

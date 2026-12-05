@@ -2,22 +2,22 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/branding/opl-gemini-companion-logo-dark.png" />
     <source media="(prefers-color-scheme: light)" srcset="assets/branding/opl-gemini-companion-logo.png" />
-    <img src="assets/branding/opl-gemini-companion-logo.png" alt="OPL Gemini Companion 标志" width="132" />
+    <img src="assets/branding/opl-gemini-companion-logo.png" alt="OPL Fleet Host 标志" width="132" />
   </picture>
 </p>
 
 <p align="center"><strong>中文</strong> | <a href="./README.en.md">English</a></p>
 
-<h1 align="center">OPL Gemini Companion</h1>
+<h1 align="center">OPL Fleet Host</h1>
 
 <p align="center"><strong>面向 Gemini for Mac（Task Mode）的零依赖通用本地伴侣套件</strong></p>
 <p align="center">后台桌面与浏览器操控 · macOS 状态栏伴侣 · 原生 TypeScript 守护进程 · Codex / Claude Code / Antigravity / 自定义 CLI 多后端派活 · 已批准主机的远端算力</p>
 
 <p align="center">
-  <img src="assets/branding/opl-gemini-companion-architecture.svg" alt="OPL Gemini Companion 架构示意图" width="100%" />
+  <img src="assets/branding/opl-gemini-companion-architecture.svg" alt="OPL Fleet Host 架构示意图" width="100%" />
 </p>
 
-OPL Gemini Companion 为运行在沙盒中的 **Gemini for Mac（Task Mode）** 提供三个独立 Local MCP。
+OPL Fleet Host 为运行在沙盒中的 **Gemini for Mac（Task Mode）** 提供三个独立 Local MCP。
 1. **后台桌面与浏览器操控**：在不抢占前台焦点的情况下查看与操作 macOS 应用和 Chrome 标签页；
 2. **宿主机多引擎任务派活**：通过运行在沙盒外的宿主机守护进程，把编程、测试与排障任务异步派发给本机 **Codex、Claude Code、Antigravity 或任意自定义 CLI**。
 3. **跨机计算**。通过已批准的 OPL Fleet 主机和 GCP Spot VM 执行 SSH 命令、持久后台任务、文件读写与电源操作。
@@ -28,7 +28,7 @@ OPL Gemini Companion 为运行在沙盒中的 **Gemini for Mac（Task Mode）** 
 
 本套件由 **1 个原生状态栏伴侣 App + 1 个宿主机守护进程 + 3 个职责解耦的 Local MCP** 组成：
 
-- **`Gemini Companion.app`（macOS 状态栏常驻应用）**：基于 SwiftPM 原生构建的轻量菜单栏应用（`LSUIElement`，无 Dock 图标），内置 **Sparkle 2（Ed25519 签名 `appcast.xml`）应用内自动更新**与**完全自包含的运行时载荷**（`Contents/Resources/companion`）。应用直接托管 `opl-agent-daemon`（让派生子进程继承 macOS TCC 与完全磁盘访问权限），并在统一菜单中监控服务、活跃任务、桌面驱动，提供「检查更新…」与一键复制 MCP 路径。
+- **`OPL Fleet Host.app`（macOS 状态栏常驻应用）**：基于 SwiftPM 原生构建的轻量菜单栏应用（`LSUIElement`，无 Dock 图标），内置 **Sparkle 2（Ed25519 签名 `appcast.xml`）应用内自动更新**与**完全自包含的运行时载荷**（`Contents/Resources/companion`）。应用直接托管 `opl-agent-daemon`（让派生子进程继承 macOS TCC 与完全磁盘访问权限），并在统一菜单中监控服务、活跃任务、桌面驱动，提供「检查更新…」与一键复制 MCP 路径。
 - **`opl-agent-daemon`（宿主机守护进程，`src/agent-daemon.ts`）**：运行在 Gemini 沙盒之外，通过 Unix Socket 与零网络文件队列（File-Queue IPC）双通道承接请求（64 位随机令牌鉴权 + `OPL_DAEMON_ALLOWED_ROOTS` 目录白名单），干净绕开沙盒断网与目录隔离限制。
 - **`Desktop Control`（Local MCP #1：`bin/desktop-mcp.sh`）**：默认对接 [Cua Driver](https://github.com/trycua/cua/blob/main/libs/cua-driver/README.md)（同时覆盖**后台桌面操控**与**无插件 CDP 浏览器操控**），也支持通过 `OPL_DESKTOP_MCP_BIN` 插入任意标准 stdio 桌面或浏览器 MCP（如 Playwright MCP）；内置代理 `src/desktop-mcp-proxy.ts` 会自动为只读和写入类工具补齐 `readOnlyHint` 与 `destructiveHint` 注解。
 - **`Agent Runner`（Local MCP #2：`bin/agent-runner-mcp.sh`）**：
@@ -46,21 +46,21 @@ OPL Gemini Companion 为运行在沙盒中的 **Gemini for Mac（Task Mode）** 
 
 ## 2 步快速上手
 
-### 第 1 步：安装并启动状态栏伴侣（`Gemini Companion.app`）
+### 第 1 步：安装并启动状态栏伴侣（`OPL Fleet Host.app`）
 
-`Gemini Companion.app` 已内置全部运行时脚本并默认启用 `OPL_DAEMON_ALLOWED_ROOTS="$HOME"`，首次启动时会引导授予**完全磁盘访问权限**，后续可通过菜单栏中的 **检查更新…**（Sparkle 2 自动更新）或 Homebrew 保持最新版本：
+`OPL Fleet Host.app` 已内置全部运行时脚本并默认启用 `OPL_DAEMON_ALLOWED_ROOTS="$HOME"`，首次启动时会引导授予**完全磁盘访问权限**，后续可通过菜单栏中的 **检查更新…**（Sparkle 2 自动更新）或 Homebrew 保持最新版本：
 
 - **方式 A：下载签名公证 DMG / Homebrew（推荐，无需克隆仓库）**
-  1. 前往 [GitHub Releases](https://github.com/gaofeng21cn/opl-gemini-companion/releases/latest) 下载经过 Apple 签名与公证的 `OPL-Gemini-Companion.dmg` 并拖入 `/Applications`，或运行：
+  1. 前往 [GitHub Releases](https://github.com/gaofeng21cn/opl-fleet-host/releases/latest) 下载经过 Apple 签名与公证的 `OPL-Fleet-Host.dmg` 并拖入 `/Applications`，或运行：
      ```bash
      brew tap gaofeng21cn/one-person-lab
-     brew install --cask opl-gemini-companion
+     brew install --cask opl-fleet-host
      ```
-  2. 打开 `Gemini Companion.app`，在菜单栏图标 **权限与诊断** 中可直接一键复制三个 MCP 脚本路径。
+  2. 打开 `OPL Fleet Host.app`，在菜单栏图标 **权限与诊断** 中可直接一键复制三个 MCP 脚本路径。
 - **方式 B：从源码构建并安装**
   ```bash
   npm run doctor
-  sh bin/build-menubar.sh --install && open "/Applications/Gemini Companion.app"
+  sh bin/build-menubar.sh --install && open "/Applications/OPL Fleet Host.app"
   ```
 
 *（如无需菜单栏图标、仅后台托管 LaunchAgent：`OPL_DAEMON_ALLOWED_ROOTS="$HOME" npm run daemon:install`。）*
@@ -73,7 +73,7 @@ OPL Gemini Companion 为运行在沙盒中的 **Gemini for Mac（Task Mode）** 
 | --- | --- | --- | --- |
 | **Server Name** | `Desktop Control` | `Agent Runner` | `Remote Compute` |
 | **Description** | `Background macOS desktop & CDP browser control (Cua Driver or custom stdio MCP)` | `Host-daemon runner for local coding CLIs (Codex app-server, Claude Code, Antigravity, and custom CLIs)` | `Run SSH commands, persistent jobs, files and power operations on approved Fleet or cloud hosts` |
-| **Command** | `~/.local/bin/opl-desktop-mcp` *（无空格软链；源码调试可用 `<仓库路径>/bin/desktop-mcp.sh`，请避免填写含空格的 `/Applications/Gemini Companion.app/...`）* | `~/.local/bin/opl-agent-runner-mcp` *（无空格软链；源码调试可用 `<仓库路径>/bin/agent-runner-mcp.sh`）* | `~/.local/bin/opl-remote-compute-mcp` *（无空格软链；源码调试可用 `<仓库路径>/bin/remote-compute-mcp.sh`）* |
+| **Command** | `~/.local/bin/opl-desktop-mcp` *（无空格软链；源码调试可用 `<仓库路径>/bin/desktop-mcp.sh`，请避免填写含空格的 `/Applications/OPL Fleet Host.app/...`）* | `~/.local/bin/opl-agent-runner-mcp` *（无空格软链；源码调试可用 `<仓库路径>/bin/agent-runner-mcp.sh`）* | `~/.local/bin/opl-remote-compute-mcp` *（无空格软链；源码调试可用 `<仓库路径>/bin/remote-compute-mcp.sh`）* |
 | **Sandbox** | `Custom Access`：放行 `/tmp/opl-gemini-companion`（经宿主机守护进程文件 IPC 桥接 Cua Driver，无需给 MCP 开网络权限） | `Custom Access`：放行 `/tmp/opl-gemini-companion`（连接宿主机守护进程即可，无需给 MCP 开高危网络权限） | `Custom Access` 放行 `/tmp/opl-gemini-companion` 文件队列 IPC |
 | **审批设置** | 重载后按需开启 **Allow always**（自动放行只读工具，保留点击/输入等写入提示） | 重载并新开对话后开启 **Allow always**（全部 11 个工具均标记 `destructiveHint: false`） | 根据影响确认文件写入、命令执行与电源操作 |
 
@@ -90,7 +90,7 @@ OPL Gemini Companion 为运行在沙盒中的 **Gemini for Mac（Task Mode）** 
 | **列举、查看或纠偏本地 Codex 会话** | 调用 `codex_list_threads`、`codex_read_thread`、`codex_steer_thread`、`codex_interrupt_thread` 或 `codex_manage_thread`。 |
 | **从终端向已有 Codex 会话同步指令** | 传入 `thread_id: "codex://threads/<id>"`，或在终端执行 `npm run sync:codex -- --thread <id> --cwd <项目路径> --message "..."`。 |
 | **使用 Claude Code / Antigravity / 自定义 CLI** | 调用 `start_agent_job`（传入 `backend="claude"`、`backend="agy"` 或自定义后端名），随后用 `get_job_status` / `get_job_output` 读取进度与 Git diff 摘要。 |
-| **查看或重启宿主机守护进程** | 点击状态栏 `Gemini Companion` 图标，或执行 `npm run daemon:status` / `npm run daemon:install`。 |
+| **查看或重启宿主机守护进程** | 点击状态栏 `OPL Fleet Host` 图标，或执行 `npm run daemon:status` / `npm run daemon:install`。 |
 
 ## 进阶配置（全部可选）
 
@@ -213,7 +213,7 @@ export OPL_DESKTOP_MCP_ARGS="-y @playwright/mcp@latest"
 | 现象 | 原因与解决方法 |
 | --- | --- |
 | **每次调 MCP 都要弹窗点允许** | `Agent Runner` 全部工具均已声明 `destructiveHint: false`；`Desktop Control` 为只读与安全查询工具自动补齐 `destructiveHint: false`（同时保留点击、输入等动作的破坏性标注）。请在 Gemini Connectors **重载 MCP** 并**新开对话**，再按需开启 **Allow always**。 |
-| **Codex / 下游 CLI 报网络或连接超时** | 请求未经过宿主机守护进程而被 Gemini 沙盒断网。请启动 `Gemini Companion.app` 或运行 `npm run daemon:install`，并确认状态栏显示 `后台服务运行中`。 |
+| **Codex / 下游 CLI 报网络或连接超时** | 请求未经过宿主机守护进程而被 Gemini 沙盒断网。请启动 `OPL Fleet Host.app` 或运行 `npm run daemon:install`，并确认状态栏显示 `后台服务运行中`。 |
 | **续接 Codex 线程报 `already has an active writer`** | Codex Desktop 对当前已加载线程持有写入锁。可省略 `thread_id` 新开持久化线程，或使用 `codex_steer_thread` 发送中途干预，也可先关闭桌面端窗口再续接。 |
 | **调用 `claude` 提示未配置网关（`require_gateway enabled`）** | 当前开启了 `OPL_CLAUDE_REQUIRE_GATEWAY=1` 或 `require_claude_gateway: true`。如需使用本机 Claude Code 原生登录态，取消该开关并重启服务；如需走代理，补全 API Key 与 `base_url` 即可。 |
 
@@ -225,7 +225,7 @@ export OPL_DESKTOP_MCP_ARGS="-y @playwright/mcp@latest"
 npm run doctor           # 环境体检、自包含 App 检测与 MCP 非交互握手验证
 npm test                 # 运行全部 TypeScript 单元测试（Node.js 原生执行）
 npm run test:swift       # 运行 Swift / Sparkle 2 单元测试
-npm run build:app        # 编译并签名自包含 Gemini Companion.app
+npm run build:app        # 编译并签名自包含 OPL Fleet Host.app
 npm run verify:sparkle   # 校验 Sparkle 2 契约与 Ed25519 appcast 签名
 npm run build:dmg        # 构建 Universal DMG 与 .sha256 校验文件
 npm run typecheck        # 严格 TypeScript 类型检查（需先 npm install 安装 devDependencies）

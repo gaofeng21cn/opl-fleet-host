@@ -44,4 +44,4 @@ jobs:
         run: |
           swift test
           ./scripts/build-app.sh --configuration release
-          ./scripts/verify-sparkle-contract.sh "dist/Gemini Companion.app"
+          ./scripts/verify-sparkle-contract.sh "dist/OPL Fleet Host.app"

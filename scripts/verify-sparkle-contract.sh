@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="${0:A:h:h}"
 INFO_PLIST="$ROOT_DIR/Resources/Info.plist"
-EXPECTED_FEED_URL="https://github.com/gaofeng21cn/opl-gemini-companion/releases/latest/download/appcast.xml"
+EXPECTED_FEED_URL="https://github.com/gaofeng21cn/opl-fleet-host/releases/latest/download/appcast.xml"
 
 # 1. Package.swift must wire Sparkle 2 into GeminiCompanion with Frameworks rpath.
 grep -Fq 'https://github.com/sparkle-project/Sparkle' "$ROOT_DIR/Package.swift"
@@ -70,14 +70,14 @@ if grep -Fq 'brew upgrade --cask' "$ROOT_DIR/Sources/GeminiCompanion/MenuBarApp.
 fi
 grep -Fq 'OPLMacMenuBarKit' "$ROOT_DIR/Sources/GeminiCompanion/AppUpdater.swift"
 grep -Fq 'OPLAppUpdater' "$ROOT_DIR/Sources/GeminiCompanion/AppUpdater.swift"
-grep -Fq 'opl-mac-menubar-kit' "$ROOT_DIR/Package.swift"
+grep -Fq 'opl-menubar-kit' "$ROOT_DIR/Package.swift"
 grep -Fq 'checkForUpdates()' "$ROOT_DIR/Sources/GeminiCompanion/MenuBarApp.swift"
 
 # 4. Release workflow and manifest must invoke reusable macOS Sparkle release workflow and appcast.xml.
 grep -Fq 'gaofeng21cn/opl-release/.github/workflows/reusable-macos-sparkle-release.yml@v1' \
   "$ROOT_DIR/.github/workflows/release.yml"
 grep -Fq 'appcast.xml' "$ROOT_DIR/.github/workflows/release.yml"
-grep -Fq '"opl-gemini-companion"' "$ROOT_DIR/.opl-release.json"
+grep -Fq '"opl-fleet-host"' "$ROOT_DIR/.opl-release.json"
 
 # 5. Optional built .app bundle deep inspection.
 if [[ $# -ge 1 && -d "$1" ]]; then
@@ -113,4 +113,4 @@ if [[ $# -ge 1 && -d "$1" ]]; then
   codesign --verify --deep --strict "$APP_BUNDLE"
 fi
 
-echo "Verified Gemini Companion Sparkle 2 contract and self-contained bundle (v$ACTUAL_VERSION, build $ACTUAL_BUILD)."
+echo "Verified OPL Fleet Host Sparkle 2 contract and self-contained bundle (v$ACTUAL_VERSION, build $ACTUAL_BUILD)."

@@ -372,7 +372,7 @@ if (!daemonAuto) {
     earlyRl.close();
     if (daemonMode === 'required') {
       process.stderr.write(
-        '[opl-desktop-proxy] Error: Host opl-agent-daemon desktop bridge is unavailable (OPL_DAEMON_MODE=required). Start Gemini Companion.app or run `npm run daemon:install`.\n',
+        '[opl-desktop-proxy] Error: Host opl-agent-daemon desktop bridge is unavailable (OPL_DAEMON_MODE=required). Start OPL Fleet Host.app or run `npm run daemon:install`.\n',
       );
       process.exit(127);
     }
@@ -380,7 +380,7 @@ if (!daemonAuto) {
       runDirectSpawnMode(upstreamArgs, bufferedLines);
     } else {
       process.stderr.write(
-        '[opl-desktop-proxy] Error: Host opl-agent-daemon desktop bridge is unavailable and no local desktop driver binary was found. Start Gemini Companion.app (or `npm run daemon:install`) and ensure cua-driver is installed.\n',
+        '[opl-desktop-proxy] Error: Host opl-agent-daemon desktop bridge is unavailable and no local desktop driver binary was found. Start OPL Fleet Host.app (or `npm run daemon:install`) and ensure cua-driver is installed.\n',
       );
       process.exit(127);
     }

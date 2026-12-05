@@ -847,7 +847,7 @@ test('space-free symlink launcher resolves companion repo even across symlinked 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opl-symlink-test-'));
   t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
 
-  const spacedBundle = path.join(tmpDir, 'Gemini Companion.app', 'Contents', 'Resources');
+  const spacedBundle = path.join(tmpDir, 'OPL Fleet Host.app', 'Contents', 'Resources');
   fs.mkdirSync(spacedBundle, { recursive: true });
   const spacedRepoLink = path.join(spacedBundle, 'companion');
   fs.symlinkSync(repo, spacedRepoLink);

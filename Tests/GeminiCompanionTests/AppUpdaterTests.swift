@@ -7,7 +7,7 @@ import XCTest
 final class AppUpdaterTests: XCTestCase {
     func testCanStartSparkleValidatesAppBundleAndInfoPlistContract() throws {
         let tempRoot = FileManager.default.temporaryDirectory
-            .appendingPathComponent("opl-gemini-companion-updater-tests-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("opl-fleet-host-updater-tests-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tempRoot) }
 
         let validPublicKey = Data(repeating: 0x2A, count: 32).base64EncodedString()
@@ -119,8 +119,8 @@ final class AppUpdaterTests: XCTestCase {
         XCTAssertTrue(updater.supportsGentleScheduledUpdateReminders)
         XCTAssertEqual(updater.availableUpdateDisplayLabel, "v0.2.1")
         XCTAssertEqual(
-            updater.tooltip(base: "Gemini Companion"),
-            "Gemini Companion · 发现新版本 v0.2.1"
+            updater.tooltip(base: "OPL Fleet Host"),
+            "OPL Fleet Host · 发现新版本 v0.2.1"
         )
 
         updater.checkForUpdates()
@@ -155,7 +155,7 @@ final class AppUpdaterTests: XCTestCase {
 
         XCTAssertEqual(
             plist["CFBundleIdentifier"] as? String,
-            "io.github.gaofeng21cn.opl-gemini-companion"
+            "io.github.gaofeng21cn.opl-fleet-host"
         )
         XCTAssertEqual(
             plist[AppUpdateConfiguration.feedURLKey] as? String,
@@ -201,8 +201,8 @@ final class AppUpdaterTests: XCTestCase {
         try FileManager.default.createDirectory(at: contentsURL, withIntermediateDirectories: true)
 
         var info: [String: Any] = [
-            "CFBundleIdentifier": "io.github.gaofeng21cn.opl-gemini-companion.tests",
-            "CFBundleName": "Gemini Companion",
+            "CFBundleIdentifier": "io.github.gaofeng21cn.opl-fleet-host.tests",
+            "CFBundleName": "OPL Fleet Host",
             "CFBundlePackageType": "APPL",
             "CFBundleShortVersionString": "0.2.0",
             "CFBundleVersion": "200",

@@ -126,7 +126,7 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         if fm.fileExists(atPath: "\(bundleParent)/src/agent-daemon.ts") {
             return RuntimeLocation(path: bundleParent, source: .repoParent)
         }
-        return RuntimeLocation(path: "\(home)/workspace/app/opl-gemini-companion", source: .fallback)
+        return RuntimeLocation(path: "\(home)/workspace/app/opl-fleet-host", source: .fallback)
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -606,7 +606,7 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         } else {
             symbolName = "sparkles"
         }
-        if let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: "Gemini Companion") {
+        if let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: "OPL Fleet Host") {
             img.isTemplate = true
             button.image = OPLMenuBarUpdateBadge.badgedImage(
                 base: img,
@@ -617,11 +617,11 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
 
         let baseTooltip: String
         if let err = snapshot.lastError, !snapshot.alive {
-            baseTooltip = "Gemini Companion · \(err)"
+            baseTooltip = "OPL Fleet Host · \(err)"
         } else {
             baseTooltip = snapshot.alive
-                ? "Gemini Companion · 运行中\(snapshot.runningCount > 0 ? "（\(snapshot.runningCount) 个活跃任务）" : "")"
-                : "Gemini Companion · 已停止"
+                ? "OPL Fleet Host · 运行中\(snapshot.runningCount > 0 ? "（\(snapshot.runningCount) 个活跃任务）" : "")"
+                : "OPL Fleet Host · 已停止"
         }
         button.toolTip = updater.tooltip(base: baseTooltip)
     }
@@ -826,7 +826,7 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
 
         menu.addItem(NSMenuItem.separator())
 
-        let quitItem = NSMenuItem(title: "退出 Gemini Companion", action: #selector(quitApp), keyEquivalent: "q")
+        let quitItem = NSMenuItem(title: "退出 OPL Fleet Host", action: #selector(quitApp), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
     }
@@ -957,13 +957,13 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         alert.alertStyle = .informational
         alert.messageText = latestSnapshot.fdaGranted
             ? "已获得完全磁盘访问权限"
-            : "建议为 Gemini Companion 授予「完全磁盘访问权限」"
+            : "建议为 OPL Fleet Host 授予「完全磁盘访问权限」"
         alert.informativeText = """
-        Gemini Companion 直接托管后台守护进程（opl-agent-daemon），其派生的 Codex / Claude Code / Antigravity / Git 等本机 CLI 会自动继承本 App 的磁盘权限，并受目录白名单（\(allowedRoots)）保护。
+        OPL Fleet Host 直接托管后台守护进程（opl-agent-daemon），其派生的 Codex / Claude Code / Antigravity / Git 等本机 CLI 会自动继承本 App 的磁盘权限，并受目录白名单（\(allowedRoots)）保护。
 
         由于 macOS 系统限制，完全磁盘访问权限需在系统设置中手动添加一次：
         1. 点击「打开完全磁盘访问设置」（如系统设置停在旧页面，请在左侧点「隐私与安全性」→ 右侧点「完全磁盘访问权限」）；
-        2. 点击列表左下角的「+」号，在「应用程序」中选择「Gemini Companion」并打开（或点「在访达中显示 App」直接拖入列表）；
+        2. 点击列表左下角的「+」号，在「应用程序」中选择「OPL Fleet Host」并打开（或点「在访达中显示 App」直接拖入列表）；
         3. 开启开关后，点菜单栏里的「重启服务」即可生效。
         """
         alert.addButton(withTitle: "打开完全磁盘访问设置")

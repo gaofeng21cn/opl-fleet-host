@@ -519,8 +519,8 @@ export class CodexAppServerClient {
 
     await this.request('initialize', {
       clientInfo: {
-        name: 'opl-gemini-companion',
-        title: 'OPL Gemini Companion',
+        name: 'opl-fleet-host',
+        title: 'OPL Fleet Host',
         version: '0.2.0',
       },
       capabilities: {

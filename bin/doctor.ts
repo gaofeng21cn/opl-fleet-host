@@ -115,7 +115,7 @@ function formatNodeVersionStatus(ver: string): string {
   return 'WARN: Node.js >= 22.18 required';
 }
 
-console.log('=== OPL Gemini Companion · Doctor ===\n');
+console.log('=== OPL Fleet Host · Doctor ===\n');
 
 const macVer = runSafe('/usr/bin/sw_vers', ['-productVersion']);
 console.log(`macOS Version : ${macVer.ok ? macVer.stdout : 'unknown'}`);
@@ -147,7 +147,7 @@ if (dshBin) {
 }
 
 const daemonStatus = await pingDaemon();
-const companionAppPath = '/Applications/Gemini Companion.app';
+const companionAppPath = '/Applications/OPL Fleet Host.app';
 const companionInstalled = fs.existsSync(companionAppPath);
 const companionExecutable = path.join(companionAppPath, 'Contents', 'MacOS', 'GeminiCompanion');
 const companionRunning = companionInstalled &&
@@ -178,7 +178,7 @@ if (companionInstalled && fs.existsSync(companionPlist)) {
 }
 console.log('\n2) 独立后台守护进程与状态栏伴侣（opl-agent-daemon · 规避沙盒隔离）');
 console.log(
-  `   - Gemini Companion.app : ${companionInstalled ? 'INSTALLED' : 'NOT INSTALLED'}${appVersionLabel} (${companionAppPath}) · ${companionRunning ? 'RUNNING' : 'NOT RUNNING'}`,
+  `   - OPL Fleet Host.app : ${companionInstalled ? 'INSTALLED' : 'NOT INSTALLED'}${appVersionLabel} (${companionAppPath}) · ${companionRunning ? 'RUNNING' : 'NOT RUNNING'}`,
 );
 if (companionInstalled) {
   console.log(
@@ -194,7 +194,7 @@ if (daemonStatus.running) {
   );
 } else {
   console.log(
-    '   - daemon               : NOT RUNNING (启动 Gemini Companion.app 或运行 npm run daemon:install 启用独立守护进程)',
+    '   - daemon               : NOT RUNNING (启动 OPL Fleet Host.app 或运行 npm run daemon:install 启用独立守护进程)',
   );
 }
 
@@ -302,7 +302,7 @@ if (daemonStatus.running) {
         : `   - Desktop Control 文件 IPC : WARN (${initRpc && !initRpc.unavailable ? initRpc.response?.error : initRpc?.error || 'bridge probe failed'})`,
     );
   } else {
-    console.log('   - Desktop Control 文件 IPC : WARN（当前 daemon 未启用桌面桥接，请重启 Gemini Companion 或 daemon）');
+    console.log('   - Desktop Control 文件 IPC : WARN（当前 daemon 未启用桌面桥接，请重启 OPL Fleet Host 或 daemon）');
   }
   const remoteRpc = await requestDaemon({ action: 'remote_tool', name: 'list_remote_hosts', args: {} }, {
     forceTransport: 'file_ipc',

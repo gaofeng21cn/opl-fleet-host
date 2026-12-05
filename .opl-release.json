@@ -1,8 +1,8 @@
 {
   "schema_version": "opl.release.v1",
-  "subject_id": "opl-gemini-companion",
+  "subject_id": "opl-fleet-host",
   "kind": "product",
-  "repository": "gaofeng21cn/opl-gemini-companion",
+  "repository": "gaofeng21cn/opl-fleet-host",
   "schedule": "manual",
   "trigger": "tag",
   "tag_prefix": "v",
@@ -41,7 +41,7 @@
       "match": "tag",
       "channel": {
         "kind": "github_release",
-        "asset_pattern": "OPL-Gemini-Companion\\.dmg"
+        "asset_pattern": "OPL-Fleet-Host\\.dmg"
       }
     }
   ]

@@ -20,7 +20,7 @@ async function call(name: string, args: Fields, forSchema = false) {
       throw new Error('宿主机守护进程未返回结果。请先核对已提交操作的状态。');
     }
     if (mode === 'required' || remote?.unavailable) {
-      throw new Error('宿主机守护进程不可用。请启动 Gemini Companion 或 opl-agent-daemon，并检查文件 IPC 权限。');
+      throw new Error('宿主机守护进程不可用。请启动 OPL Fleet Host 或 opl-agent-daemon，并检查文件 IPC 权限。');
     }
   }
   return executeRemoteComputeTool(name, args);

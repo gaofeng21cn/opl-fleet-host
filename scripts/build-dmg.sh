@@ -3,13 +3,13 @@ set -euo pipefail
 
 ROOT_DIR="${0:A:h:h}"
 DIST_DIR="$ROOT_DIR/dist"
-APP_NAME="Gemini Companion.app"
-DMG_NAME="${OPL_DMG_NAME:-OPL-Gemini-Companion.dmg}"
+APP_NAME="OPL Fleet Host.app"
+DMG_NAME="${OPL_DMG_NAME:-OPL-Fleet-Host.dmg}"
 DMG_PATH="$DIST_DIR/$DMG_NAME"
 CHECKSUM_PATH="$DMG_PATH.sha256"
 SIGNING_IDENTITY="${OPL_SIGNING_IDENTITY:--}"
 SKIP_APP_BUILD="${OPL_SKIP_APP_BUILD:-0}"
-STAGING_DIR="$(mktemp -d "${TMPDIR:-/tmp}/opl-gemini-companion-dmg.XXXXXX")"
+STAGING_DIR="$(mktemp -d "${TMPDIR:-/tmp}/opl-fleet-host-dmg.XXXXXX")"
 
 cleanup() {
   rm -rf "$STAGING_DIR"
@@ -30,7 +30,7 @@ ln -s /Applications "$STAGING_DIR/Applications"
 
 rm -f "$DMG_PATH" "$CHECKSUM_PATH"
 hdiutil create \
-  -volname "Gemini Companion" \
+  -volname "OPL Fleet Host" \
   -srcfolder "$STAGING_DIR" \
   -format UDZO \
   -ov \

@@ -2,22 +2,22 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/branding/opl-gemini-companion-logo-dark.png" />
     <source media="(prefers-color-scheme: light)" srcset="assets/branding/opl-gemini-companion-logo.png" />
-    <img src="assets/branding/opl-gemini-companion-logo.png" alt="OPL Gemini Companion logo" width="132" />
+    <img src="assets/branding/opl-gemini-companion-logo.png" alt="OPL Fleet Host logo" width="132" />
   </picture>
 </p>
 
 <p align="center"><a href="./README.md">中文</a> | <strong>English</strong></p>
 
-<h1 align="center">OPL Gemini Companion</h1>
+<h1 align="center">OPL Fleet Host</h1>
 
 <p align="center"><strong>Zero-dependency universal local macOS companion suite for Gemini for Mac (Task Mode)</strong></p>
 <p align="center">Background desktop &amp; browser control · Native macOS menu bar · Native TypeScript host daemon · Multi-CLI dispatch (Codex, Claude Code, Antigravity &amp; custom CLIs) · Remote compute on approved hosts</p>
 
 <p align="center">
-  <img src="assets/branding/opl-gemini-companion-architecture.en.svg" alt="OPL Gemini Companion architecture diagram" width="100%" />
+  <img src="assets/branding/opl-gemini-companion-architecture.en.svg" alt="OPL Fleet Host architecture diagram" width="100%" />
 </p>
 
-OPL Gemini Companion extends sandboxed **Gemini for Mac (Task Mode)** with three Local MCP servers.
+OPL Fleet Host extends sandboxed **Gemini for Mac (Task Mode)** with three Local MCP servers.
 1. **Background desktop & browser control**: Inspect and automate macOS apps and Chrome tabs without stealing foreground focus.
 2. **Host-daemon multi-CLI dispatch**: Run engineering, testing, and debugging tasks asynchronously outside the Gemini sandbox via **Codex, Claude Code, Antigravity, or any custom CLI**.
 3. **Remote compute** on approved OPL Fleet hosts and GCP Spot VMs, with SSH commands, persistent jobs, file I/O, and power controls.
@@ -28,7 +28,7 @@ Every built-in CLI **inherits your local authentication, Keychain, and configura
 
 The suite consists of **1 native macOS menu bar app + 1 host daemon + 3 decoupled Local MCP servers**:
 
-- **`Gemini Companion.app` (macOS Menu Bar App)**: Native SwiftPM app (`LSUIElement`, no Dock icon) with **Sparkle 2 Ed25519-signed in-app automatic updates** and an **embedded self-contained runtime** (`Contents/Resources/companion`). Hosts `opl-agent-daemon` (inheriting macOS TCC / Full Disk Access), unifies daemon, job, and desktop driver status, and exposes native "Check for Updates…" and one-click MCP path copy actions.
+- **`OPL Fleet Host.app` (macOS Menu Bar App)**: Native SwiftPM app (`LSUIElement`, no Dock icon) with **Sparkle 2 Ed25519-signed in-app automatic updates** and an **embedded self-contained runtime** (`Contents/Resources/companion`). Hosts `opl-agent-daemon` (inheriting macOS TCC / Full Disk Access), unifies daemon, job, and desktop driver status, and exposes native "Check for Updates…" and one-click MCP path copy actions.
 - **`opl-agent-daemon` (Host Daemon, `src/agent-daemon.ts`)**: Runs outside Gemini's sandbox via dual Unix Socket + zero-network File-Queue IPC (64-char random token auth + `OPL_DAEMON_ALLOWED_ROOTS` directory allowlist), bypassing sandbox network blocks and directory restrictions cleanly.
 - **`Desktop Control` (Local MCP #1 — `bin/desktop-mcp.sh`)**: Connects to [Cua Driver](https://github.com/trycua/cua/blob/main/libs/cua-driver/README.md) by default (**background macOS app control** + **extensionless CDP browser control**), and supports plugging in any standard stdio desktop/browser MCP via `OPL_DESKTOP_MCP_BIN` (e.g., Playwright MCP). Wrapped by `src/desktop-mcp-proxy.ts` to populate `readOnlyHint` and `destructiveHint` tool annotations.
 - **`Agent Runner` (Local MCP #2 — `bin/agent-runner-mcp.sh`)**:
@@ -46,21 +46,21 @@ The suite consists of **1 native macOS menu bar app + 1 host daemon + 3 decouple
 
 ## Quick Start (2 Steps)
 
-### Step 1: Install and launch the menu bar companion (`Gemini Companion.app`)
+### Step 1: Install and launch the menu bar companion (`OPL Fleet Host.app`)
 
-`Gemini Companion.app` bundles its own runtime payload, enforces `OPL_DAEMON_ALLOWED_ROOTS="$HOME"` by default, guides you through **Full Disk Access** on first launch, and stays up to date via **Sparkle 2** in-app updates or Homebrew Cask:
+`OPL Fleet Host.app` bundles its own runtime payload, enforces `OPL_DAEMON_ALLOWED_ROOTS="$HOME"` by default, guides you through **Full Disk Access** on first launch, and stays up to date via **Sparkle 2** in-app updates or Homebrew Cask:
 
 - **Option A: Notarized DMG / Homebrew (Recommended — no repo clone needed)**
-  1. Download the signed & notarized `OPL-Gemini-Companion.dmg` from [GitHub Releases](https://github.com/gaofeng21cn/opl-gemini-companion/releases/latest) and drag it to `/Applications`, or run:
+  1. Download the signed & notarized `OPL-Fleet-Host.dmg` from [GitHub Releases](https://github.com/gaofeng21cn/opl-fleet-host/releases/latest) and drag it to `/Applications`, or run:
      ```bash
      brew tap gaofeng21cn/one-person-lab
-     brew install --cask opl-gemini-companion
+     brew install --cask opl-fleet-host
      ```
-  2. Open `Gemini Companion.app`. You can copy all three Local MCP script paths directly from **Permissions & Diagnostics** in the menu bar.
+  2. Open `OPL Fleet Host.app`. You can copy all three Local MCP script paths directly from **Permissions & Diagnostics** in the menu bar.
 - **Option B: Build from source**
   ```bash
   npm run doctor
-  sh bin/build-menubar.sh --install && open "/Applications/Gemini Companion.app"
+  sh bin/build-menubar.sh --install && open "/Applications/OPL Fleet Host.app"
   ```
 
 *(Headless LaunchAgent alternative without the menu bar app: `OPL_DAEMON_ALLOWED_ROOTS="$HOME" npm run daemon:install`.)*
@@ -73,7 +73,7 @@ Open **Gemini for Mac → Task Mode (`⌘.`) → Customize → Connectors → + 
 | --- | --- | --- | --- |
 | **Server Name** | `Desktop Control` | `Agent Runner` | `Remote Compute` |
 | **Description** | `Background macOS desktop & CDP browser control (Cua Driver or custom stdio MCP)` | `Host-daemon runner for local coding CLIs (Codex app-server, Claude Code, Antigravity, and custom CLIs)` | `Run SSH commands, persistent jobs, files and power operations on approved Fleet or cloud hosts` |
-| **Command** | `~/.local/bin/opl-desktop-mcp` *(space-free symlink; or `<repo-path>/bin/desktop-mcp.sh` from source — avoid spaces in `/Applications/Gemini Companion.app/...`)* | `~/.local/bin/opl-agent-runner-mcp` *(space-free symlink; or `<repo-path>/bin/agent-runner-mcp.sh`)* | `~/.local/bin/opl-remote-compute-mcp` *(space-free symlink; or `<repo-path>/bin/remote-compute-mcp.sh`)* |
+| **Command** | `~/.local/bin/opl-desktop-mcp` *(space-free symlink; or `<repo-path>/bin/desktop-mcp.sh` from source — avoid spaces in `/Applications/OPL Fleet Host.app/...`)* | `~/.local/bin/opl-agent-runner-mcp` *(space-free symlink; or `<repo-path>/bin/agent-runner-mcp.sh`)* | `~/.local/bin/opl-remote-compute-mcp` *(space-free symlink; or `<repo-path>/bin/remote-compute-mcp.sh`)* |
 | **Sandbox** | `Custom Access`: grant `/tmp/opl-gemini-companion` to bridge host `cua-driver` via File-Queue IPC without enabling network access in the MCP | `Custom Access`: grant `/tmp/opl-gemini-companion` to reach the host daemon without enabling host network access in the MCP | `Custom Access` grants `/tmp/opl-gemini-companion` for File-Queue IPC |
 | **Approvals** | Enable **Allow always** after reload (read-only tools marked non-destructive; click/type actions preserve destructive warnings) | Enable **Allow always** in a new chat after reload (all 11 tools declare `destructiveHint: false`) | Approve writes, execution, and power actions according to their impact |
 
@@ -90,7 +90,7 @@ Recommended safety & collaboration templates:
 | **List, inspect, steer, or manage local Codex threads** | Call `codex_list_threads`, `codex_read_thread`, `codex_steer_thread`, `codex_interrupt_thread`, or `codex_manage_thread`. |
 | **Sync context to an existing Codex thread from CLI** | Pass `thread_id: "codex://threads/<id>"`, or run `npm run sync:codex -- --thread <id> --cwd <repo> --message "..."`. |
 | **Run Claude Code, Antigravity, or a custom CLI** | Call `start_agent_job` (`backend="claude"`, `"agy"`, or your custom backend ID), then poll `get_job_status` / `get_job_output` for logs and Git diff summaries. |
-| **Inspect or restart the host daemon** | Use the `Gemini Companion` menu bar icon, or run `npm run daemon:status` / `npm run daemon:install`. |
+| **Inspect or restart the host daemon** | Use the `OPL Fleet Host` menu bar icon, or run `npm run daemon:status` / `npm run daemon:install`. |
 
 ## Advanced Configuration (All Optional)
 
@@ -213,7 +213,7 @@ The host daemon uses non-interactive SSH authentication and the host’s gcloud 
 | Symptom | Cause & Resolution |
 | --- | --- |
 | **Approval prompt appears on every MCP tool call** | All 11 `Agent Runner` tools declare `destructiveHint: false`; `Desktop Control` marks read-only/inspection tools `destructiveHint: false` while keeping destructive hints on click/type actions. Reload Connectors in Gemini, start a **new chat**, and enable **Allow always** where appropriate. |
-| **Codex / CLI fails with network or request errors** | Calls bypassed the host daemon and hit Gemini's sandbox network block. Start `Gemini Companion.app` (or run `npm run daemon:install`) and confirm the daemon is running. |
+| **Codex / CLI fails with network or request errors** | Calls bypassed the host daemon and hit Gemini's sandbox network block. Start `OPL Fleet Host.app` (or run `npm run daemon:install`) and confirm the daemon is running. |
 | **Resuming a thread reports `already has an active writer`** | Codex Desktop holds an active writer lock on that loaded thread. Omit `thread_id` to start a new persistent thread, steer the live run via `codex_steer_thread`, or close the thread in Codex Desktop first. |
 | **`claude` errors with `require_gateway enabled`** | Opt-in gateway protection (`OPL_CLAUDE_REQUIRE_GATEWAY=1` or `require_claude_gateway: true`) is active without a custom key and base URL. Either disable the flag to use local Claude auth or configure your gateway credentials. |
 
@@ -225,7 +225,7 @@ Sources live in `Sources/GeminiCompanion/*.swift`, `Tests/GeminiCompanionTests/*
 npm run doctor           # Environment diagnostics, self-contained .app inspection & MCP check
 npm test                 # Run all TypeScript unit tests natively via Node.js
 npm run test:swift       # Run Swift / Sparkle 2 unit tests
-npm run build:app        # Build & sign self-contained Gemini Companion.app
+npm run build:app        # Build & sign self-contained OPL Fleet Host.app
 npm run verify:sparkle   # Verify Sparkle 2 contract and signed appcast generation
 npm run build:dmg        # Build universal DMG and .sha256 checksum
 npm run typecheck        # Strict TypeScript static check (requires devDependencies via npm install)

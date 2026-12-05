@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="${0:A:h:h}"
 CONFIGURATION="release"
-APP_NAME="Gemini Companion.app"
+APP_NAME="OPL Fleet Host.app"
 OUTPUT_PATH="$ROOT_DIR/dist/$APP_NAME"
 SIGNING_IDENTITY="${OPL_SIGNING_IDENTITY:--}"
 EXPECTED_TEAM_ID="${OPL_EXPECTED_TEAM_ID:-}"
@@ -13,7 +13,7 @@ BUILD_NUMBER=""
 EXPLICIT_BUILD_NUMBER=0
 UNIVERSAL=0
 INSTALL_APP=0
-EXPECTED_FEED_URL="https://github.com/gaofeng21cn/opl-gemini-companion/releases/latest/download/appcast.xml"
+EXPECTED_FEED_URL="https://github.com/gaofeng21cn/opl-fleet-host/releases/latest/download/appcast.xml"
 
 compute_monotonic_build_number() {
   local ver="$1"
@@ -119,7 +119,7 @@ elif [[ -f "$ROOT_DIR/assets/icon.jpg" ]]; then
   CUSTOM_ICON="$ROOT_DIR/assets/icon.jpg"
 fi
 
-ICON_TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/opl-gemini-companion-icon.XXXXXX")"
+ICON_TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/opl-fleet-host-icon.XXXXXX")"
 cleanup() {
   rm -rf "$ICON_TMP_DIR"
 }
@@ -213,21 +213,21 @@ if [[ "$SIGNING_IDENTITY" != "-" ]]; then
   fi
 fi
 
-echo "[opl-gemini-companion] Built: $OUTPUT_PATH (version=$VERSION build=$BUILD_NUMBER)"
+echo "[opl-fleet-host] Built: $OUTPUT_PATH (version=$VERSION build=$BUILD_NUMBER)"
 
 if (( INSTALL_APP )); then
   TARGET="/Applications/$APP_NAME"
-  STAGING="/Applications/.Gemini Companion.app.staging.$$"
+  STAGING="/Applications/.OPL Fleet Host.app.staging.$$"
   rm -rf "$STAGING"
   ditto "$OUTPUT_PATH" "$STAGING"
   rm -rf "$TARGET"
   mv "$STAGING" "$TARGET"
-  echo "[opl-gemini-companion] Installed: $TARGET"
+  echo "[opl-fleet-host] Installed: $TARGET"
 
   LOCAL_BIN_DIR="$HOME/.local/bin"
   mkdir -p "$LOCAL_BIN_DIR"
   ln -sfn "$TARGET/Contents/Resources/companion/bin/desktop-mcp.sh" "$LOCAL_BIN_DIR/opl-desktop-mcp"
   ln -sfn "$TARGET/Contents/Resources/companion/bin/agent-runner-mcp.sh" "$LOCAL_BIN_DIR/opl-agent-runner-mcp"
   ln -sfn "$TARGET/Contents/Resources/companion/bin/remote-compute-mcp.sh" "$LOCAL_BIN_DIR/opl-remote-compute-mcp"
-  echo "[opl-gemini-companion] Linked space-free MCP commands in $LOCAL_BIN_DIR"
+  echo "[opl-fleet-host] Linked space-free MCP commands in $LOCAL_BIN_DIR"
 fi
