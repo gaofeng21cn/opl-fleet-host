@@ -107,12 +107,19 @@ export function readFleetHostBridgeSnapshot(stateRoot = defaultStateRoot()): Fle
     notifications: [],
   };
   const loaded = readJsonFile<Partial<FleetHostBridgeSnapshot>>(bridgeHostSnapshotPath(stateRoot), empty);
+  const inflight = new Set(readInflightRemoteJobs(stateRoot).map((job) => `rc-job-${job.job_id}`));
+  const cutoff = Date.now() - 10 * 60_000;
+  const recent = Array.isArray(loaded.recent_dispatches) ? loaded.recent_dispatches : [];
+  const recentDispatches = recent.filter((item) => !(
+    item.status === 'started' && item.run_id.startsWith('rc-job-') &&
+    !inflight.has(item.run_id) && Date.parse(item.started_at) < cutoff
+  ));
   return {
     schema: 'opl_fleet_host_bridge_snapshot.v1',
     updated_at: typeof loaded.updated_at === 'string' ? loaded.updated_at : empty.updated_at,
-    remote_running_jobs: typeof loaded.remote_running_jobs === 'number' ? loaded.remote_running_jobs : 0,
+    remote_running_jobs: inflight.size,
     nodes: Array.isArray(loaded.nodes) ? loaded.nodes : [],
-    recent_dispatches: Array.isArray(loaded.recent_dispatches) ? loaded.recent_dispatches : [],
+    recent_dispatches: recentDispatches,
     notifications: Array.isArray(loaded.notifications) ? loaded.notifications : [],
   };
 }

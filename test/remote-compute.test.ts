@@ -99,7 +99,15 @@ function fixture(t: TestContext) {
   const env = {
     ...process.env,
     PATH: bin + path.delimiter + process.env.PATH,
+    HOME: root,
     OPL_USER_HOME: root,
+    OPL_FLEET_STATE_ROOT: path.join(root, 'fleet-state'),
+    OPL_FLEET_STATE_DIR: path.join(root, 'fleet-state'),
+    OPL_BRIDGE_STATE_DIR: path.join(root, 'bridge-state'),
+    OPL_FLEET_BIN: path.join(bin, 'opl-fleet'),
+    OPL_FLEET_INSTANCE_POINTER: pointer,
+    OPL_DISABLE_FLEET_BACKGROUND_PROBE: '1',
+    OPL_DISABLE_REMOTE_JOB_REAPER: '1',
     OPL_FLOW_INSTANCE_POINTER: pointer,
     OPL_FLEET_ROUTES_PATH: routes,
     OPL_COMPANION_CONFIG_PATH: config,
@@ -107,7 +115,9 @@ function fixture(t: TestContext) {
     OPL_TEST_REMOTE_LOG: log,
     CLOUDSDK_PYTHON: '/fixture/system-python',
   };
-  const envNames = ['PATH', 'OPL_USER_HOME', 'OPL_FLOW_INSTANCE_POINTER', 'OPL_FLEET_ROUTES_PATH',
+  const envNames = ['PATH', 'HOME', 'OPL_USER_HOME', 'OPL_FLEET_STATE_ROOT', 'OPL_FLEET_STATE_DIR',
+    'OPL_BRIDGE_STATE_DIR', 'OPL_FLEET_BIN', 'OPL_FLEET_INSTANCE_POINTER',
+    'OPL_DISABLE_FLEET_BACKGROUND_PROBE', 'OPL_DISABLE_REMOTE_JOB_REAPER', 'OPL_FLOW_INSTANCE_POINTER', 'OPL_FLEET_ROUTES_PATH',
     'OPL_COMPANION_CONFIG_PATH', 'OPL_TEST_REMOTE_HOME', 'OPL_TEST_REMOTE_LOG', 'CLOUDSDK_PYTHON'] as const;
   const previous = envNames.map((key) => [key, process.env[key]] as const);
   for (const key of envNames) process.env[key] = env[key];

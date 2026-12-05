@@ -11,7 +11,12 @@ import {
   probeFleetNodesForBridge,
   reapInflightRemoteJobsOnce,
 } from '../src/remote-compute.ts';
-import { readFleetHostBridgeSnapshot } from '../src/fleet-bridge-host.ts';
+import {
+  bridgeHostSnapshotPath,
+  inflightJobsPath,
+  readFleetHostBridgeSnapshot,
+  writeFleetNodesToBridgeSnapshot,
+} from '../src/fleet-bridge-host.ts';
 
 test('tracks caller provenance, enforces graded L0/L1 notifications, probes without SSH storm, and reaps forgotten remote jobs', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'opl-fleet-bridge-host-'));
@@ -164,4 +169,29 @@ test('tracks caller provenance, enforces graded L0/L1 notifications, probes with
   assert.ok(snap.notifications.some((n) => n.category === 'opl.fleet.dispatch.finished' && n.title === '舰队任务已完成'));
   const callsLog = fs.readFileSync(log, 'utf8');
   assert.match(callsLog, /run-record .*--origin-carrier antigravity --origin-context workspace/);
+});
+
+test('publishes active and recent jobs while dropping only stale orphaned starts', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'opl-fleet-orphaned-jobs-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const old = new Date(Date.now() - 11 * 60_000).toISOString();
+  const recent = new Date().toISOString();
+  fs.writeFileSync(inflightJobsPath(root), JSON.stringify({ jobs: [{ job_id: 'active' }] }));
+  fs.writeFileSync(bridgeHostSnapshotPath(root), JSON.stringify({
+    remote_running_jobs: 2,
+    recent_dispatches: [
+      { run_id: 'rc-job-orphaned', status: 'started', started_at: old },
+      { run_id: 'rc-job-active', status: 'started', started_at: old },
+      { run_id: 'rc-job-recent', status: 'started', started_at: recent },
+      { run_id: 'rc-job-finished', status: 'completed', started_at: old },
+    ],
+  }));
+
+  writeFleetNodesToBridgeSnapshot([], undefined, {}, root);
+
+  const snapshot = JSON.parse(fs.readFileSync(bridgeHostSnapshotPath(root), 'utf8'));
+  assert.equal(snapshot.remote_running_jobs, 1);
+  assert.deepEqual(snapshot.recent_dispatches.map((item: { run_id: string }) => item.run_id), [
+    'rc-job-active', 'rc-job-recent', 'rc-job-finished',
+  ]);
 });

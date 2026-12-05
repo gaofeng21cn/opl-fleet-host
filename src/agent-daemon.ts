@@ -13,7 +13,7 @@ import {
 } from './remote-compute.ts';
 import type { RunnerToolArgs } from './runner-core.ts';
 
-const DAEMON_VERSION = '0.3.3';
+const DAEMON_VERSION = '0.3.4';
 const MAX_RPC_LINE_BYTES = 32 * 1024 * 1024;
 
 export interface DaemonPaths {

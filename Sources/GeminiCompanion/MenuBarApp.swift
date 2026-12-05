@@ -174,6 +174,8 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
     private let bridgeBus = FleetBridgeBus()
 
     private var timer: Timer?
+    private var bridgeWatcher: FleetBridgeDirectoryWatcher?
+    private var isDrainingGateway = false
     private var hostedDaemon: Process?
     private var hostedDaemonPid: Int32?
     private var daemonStartedAt: Date?
@@ -271,6 +273,9 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
 
         // Start App-hosted daemon so child agents inherit this .app's TCC permissions
         ensureHostedDaemonRunning()
+        bridgeWatcher = FleetBridgeDirectoryWatcher(bus: bridgeBus) { [weak self] in
+            self?.refreshStatusAsync(checkFdaPrompt: false, bridgeEvent: true)
+        }
         ensurePeerBridgeCompanionsHydrated()
         refreshStatusAsync(checkFdaPrompt: true)
 
@@ -348,6 +353,8 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         intentionalStop = true
         timer?.invalidate()
         timer = nil
+        bridgeWatcher?.stop()
+        bridgeWatcher = nil
         bridgeBus.removeSlot(.host)
         if let proc = hostedDaemon, proc.isRunning {
             proc.terminate()
@@ -378,10 +385,11 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         if slots[.link] == nil && !linkRunning {
             launchInstalledApp(named: ["OPL Fleet Link.app"], activates: false)
         }
-        triggerHeadlessGatewayDrain()
+        triggerHeadlessGatewayDrain(force: true)
     }
 
-    private func triggerHeadlessGatewayDrain() {
+    private func triggerHeadlessGatewayDrain(force: Bool = false) {
+        guard !isDrainingGateway, force || bridgeBus.hasPendingActions(for: .gateway) else { return }
         let running = NSRunningApplication.runningApplications(
             withBundleIdentifier: "com.onepersonlab.codex-model-manager"
         )
@@ -394,16 +402,18 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         guard let binPath = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
             return
         }
+        isDrainingGateway = true
         Task.detached(priority: .userInitiated) { [weak self] in
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: binPath)
             proc.arguments = ["--drain-bridge-once"]
-            proc.standardOutput = Pipe()
-            proc.standardError = Pipe()
-            try? proc.run()
-            proc.waitUntilExit()
+            proc.standardOutput = FileHandle.nullDevice
+            proc.standardError = FileHandle.nullDevice
+            let didLaunch = (try? proc.run()) != nil
+            if didLaunch { proc.waitUntilExit() }
             await MainActor.run {
-                self?.refreshStatusAsync(checkFdaPrompt: false)
+                self?.isDrainingGateway = false
+                self?.refreshStatusAsync(checkFdaPrompt: false, bridgeEvent: true, drainGateway: didLaunch && proc.terminationStatus == 0)
             }
         }
     }
@@ -973,7 +983,13 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         }
     }
 
-    private func refreshStatusAsync(checkFdaPrompt: Bool) {
+    private func refreshStatusAsync(checkFdaPrompt: Bool, bridgeEvent: Bool = false, drainGateway: Bool = true) {
+        if bridgeEvent {
+            drainBridgeActions()
+            if drainGateway { triggerHeadlessGatewayDrain() }
+            updateBridgeElection()
+            return
+        }
         let hostedRunning = hostedDaemon?.isRunning == true
         let errSnapshot = lastStartError
         let stateDir = self.stateDir
@@ -991,9 +1007,7 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
             self.viewModel.snapshot = snapshot
 
             // 1. Drain any cross-slot actions sent to .host
-            for action in self.bridgeBus.drainActions(for: .host) {
-                self.handleBridgeCommand(action)
-            }
+            self.drainBridgeActions()
 
             // 2. Publish .host slot to the shared Fleet Bridge bus
             let hostPayload = self.buildHostSlotPayload(from: snapshot)
@@ -1006,21 +1020,32 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
             )
 
             // 3. Evaluate single-icon election & unified strip across all active Fleet slots
-            let activeSlots = self.bridgeBus.readActiveSlots()
-            let evaluated = FleetBridgeElection.evaluate(
-                selfSlot: .host,
-                cooperationEnabled: self.cooperationEnabled,
-                slots: activeSlots
-            )
-            self.viewModel.bridgeState = evaluated
+            self.updateBridgeElection()
             self.deliverPendingDaemonNotifications(snapshot.fleetBridge)
-            self.updateStatusButton()
 
             if checkFdaPrompt && !snapshot.fdaGranted && !self.promptedFdaThisSession {
                 self.promptedFdaThisSession = true
                 self.promptForFullDiskAccess(interactive: false)
             }
         }
+    }
+
+    private func drainBridgeActions() {
+        for action in bridgeBus.drainActions(for: .host) {
+            handleBridgeCommand(action)
+        }
+    }
+
+    private func updateBridgeElection() {
+        let prefs = bridgeBus.readPreferences()
+        let evaluated = FleetBridgeElection.evaluate(
+            selfSlot: .host,
+            cooperationEnabled: prefs.cooperationEnabled,
+            stripMode: self.stripMode,
+            slots: bridgeBus.readActiveSlots()
+        )
+        if viewModel.bridgeState != evaluated { viewModel.bridgeState = evaluated }
+        updateStatusButton()
     }
 
     private func updateStatusButton() {

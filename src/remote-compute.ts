@@ -96,7 +96,7 @@ function fleetPaths() {
   const configDir = path.join(home(), '.config', 'opl-flow');
   const pointerRaw = process.env.OPL_FLEET_INSTANCE_POINTER || process.env.OPL_FLOW_INSTANCE_POINTER;
   const routesRaw = process.env.OPL_FLEET_ROUTES_PATH || process.env.OPL_FLEET_ROUTES;
-  const stateRaw = process.env.OPL_FLEET_STATE_ROOT;
+  const stateRaw = process.env.OPL_FLEET_STATE_ROOT || process.env.OPL_FLEET_STATE_DIR;
   const pointer = expandHome(pointerRaw || path.join(configDir, 'instance.json'));
   const routes = expandHome(routesRaw || path.join(configDir, 'fleet', 'routes.json'));
   const stateRoot = stateRaw ? expandHome(stateRaw) : undefined;
@@ -1533,7 +1533,7 @@ export async function probeFleetNodesForBridge(stateRoot?: string): Promise<Brid
       site: summary.site,
       network_tier: summary.network_tier,
       live_state: liveState,
-      hardware_summary: summary.labels.slice(0, 3).join(' · ') || null,
+      hardware_summary: summary.labels.slice(0, 4).join(' · ') || null,
       active_lease_owner: leaseOwner,
       wake_capable: wakeCapable,
       sleep_capable: summary.sleep_configured,
