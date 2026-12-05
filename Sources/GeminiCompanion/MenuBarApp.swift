@@ -193,11 +193,20 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
     private let launchAgentLabel = "com.opl.agent-daemon"
 
     private var cooperationEnabled: Bool {
-        get {
-            UserDefaults.standard.object(forKey: FleetBridgeElection.cooperationDefaultsKey) as? Bool ?? true
-        }
+        get { bridgeBus.readPreferences().cooperationEnabled }
         set {
-            UserDefaults.standard.set(newValue, forKey: FleetBridgeElection.cooperationDefaultsKey)
+            var prefs = bridgeBus.readPreferences()
+            prefs.cooperationEnabled = newValue
+            try? bridgeBus.writePreferences(prefs)
+        }
+    }
+
+    private var stripMode: FleetBridgeStripMode {
+        get { bridgeBus.readPreferences().stripMode }
+        set {
+            var prefs = bridgeBus.readPreferences()
+            prefs.stripMode = newValue
+            try? bridgeBus.writePreferences(prefs)
         }
     }
 
@@ -283,6 +292,10 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
                 self?.cooperationEnabled = enabled
                 self?.refreshStatusAsync(checkFdaPrompt: false)
             },
+            onSelectStripMode: { [weak self] mode in
+                self?.stripMode = mode
+                self?.refreshStatusAsync(checkFdaPrompt: false)
+            },
             onToggleNotifications: { [weak self] enabled in
                 FleetBridgeNotificationRouter.shared.notificationsEnabled = enabled
                 self?.viewModel.notificationsEnabled = enabled
@@ -302,7 +315,7 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
             },
             onQuit: { [weak self] in self?.quitApp() }
         )
-        popover.contentViewController = NSHostingController(rootView: rootView)
+        popover.contentViewController = OPLPopoverSizingHostingController(rootView: rootView, popover: popover)
     }
 
     @objc private func statusItemClicked(_ sender: AnyObject?) {
@@ -353,10 +366,16 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
     private func ensurePeerBridgeCompanionsHydrated() {
         guard cooperationEnabled else { return }
         let slots = bridgeBus.readActiveSlots()
-        if slots[.agent] == nil {
+        let agentRunning = !NSRunningApplication.runningApplications(
+            withBundleIdentifier: "io.github.gaofeng21cn.opl-fleet-agent"
+        ).isEmpty
+        if slots[.agent] == nil && !agentRunning {
             launchInstalledApp(named: ["OPL Fleet Agent.app"], activates: false)
         }
-        if slots[.link] == nil {
+        let linkRunning = !NSRunningApplication.runningApplications(
+            withBundleIdentifier: "io.github.gaofeng21cn.opl-fleet-link"
+        ).isEmpty
+        if slots[.link] == nil && !linkRunning {
             launchInstalledApp(named: ["OPL Fleet Link.app"], activates: false)
         }
         triggerHeadlessGatewayDrain()
@@ -444,6 +463,14 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
             }
         case "open_flow_dashboard":
             launchInstalledApp(named: ["One Person Lab.app"])
+        case "open_bridge_popover":
+            if let rawTab = command.arguments["tab"], let tab = FleetBridgeTab(rawValue: rawTab) {
+                viewModel.selectedTab = tab
+            }
+            if !popover.isShown, let button = statusItem?.button {
+                popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+                NSApp.activate(ignoringOtherApps: true)
+            }
         default:
             break
         }
@@ -1204,6 +1231,7 @@ private struct PopoverContainerView: View {
     @ObservedObject var updater: AppUpdater
     let onSendAction: (FleetBridgeActionCommand) -> Void
     let onToggleCooperation: (Bool) -> Void
+    let onSelectStripMode: (FleetBridgeStripMode) -> Void
     let onToggleNotifications: (Bool) -> Void
     let onRefresh: () -> Void
     let onRestart: () -> Void
@@ -1223,6 +1251,7 @@ private struct PopoverContainerView: View {
             notificationsEnabled: viewModel.notificationsEnabled,
             onSendAction: onSendAction,
             onToggleCooperation: onToggleCooperation,
+            onSelectStripMode: onSelectStripMode,
             onToggleNotifications: onToggleNotifications,
             onRefresh: onRefresh,
             onQuit: onQuit
