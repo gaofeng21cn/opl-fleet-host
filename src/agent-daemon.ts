@@ -10,10 +10,11 @@ import {
   executeRemoteComputeTool,
   probeFleetNodesForBridge,
   reapInflightRemoteJobsOnce,
+  refreshFuelQuotaCacheOnce,
 } from './remote-compute.ts';
 import type { RunnerToolArgs } from './runner-core.ts';
 
-const DAEMON_VERSION = '0.3.4';
+const DAEMON_VERSION = '0.3.5';
 const MAX_RPC_LINE_BYTES = 32 * 1024 * 1024;
 
 export interface DaemonPaths {
@@ -402,13 +403,19 @@ export async function startAgentDaemon({
   atomicWriteJson(paths.metaPath, meta);
 
   let fleetProbeTimer: ReturnType<typeof setInterval> | null = null;
+  let fuelCacheTimer: ReturnType<typeof setInterval> | null = null;
   let remoteReaperTimer: ReturnType<typeof setInterval> | null = null;
   if (process.env.OPL_DISABLE_FLEET_BACKGROUND_PROBE !== '1') {
     void probeFleetNodesForBridge(paths.stateRoot).catch(() => {});
+    void refreshFuelQuotaCacheOnce().catch(() => {});
     fleetProbeTimer = setInterval(() => {
       void probeFleetNodesForBridge(paths.stateRoot).catch(() => {});
     }, 45_000);
     fleetProbeTimer.unref();
+    fuelCacheTimer = setInterval(() => {
+      void refreshFuelQuotaCacheOnce().catch(() => {});
+    }, 180_000);
+    fuelCacheTimer.unref();
   }
   if (process.env.OPL_DISABLE_REMOTE_JOB_REAPER !== '1') {
     remoteReaperTimer = setInterval(() => {
@@ -424,6 +431,7 @@ export async function startAgentDaemon({
     if (ipcTimer) clearInterval(ipcTimer);
     if (ipcGcTimer) clearInterval(ipcGcTimer);
     if (fleetProbeTimer) clearInterval(fleetProbeTimer);
+    if (fuelCacheTimer) clearInterval(fuelCacheTimer);
     if (remoteReaperTimer) clearInterval(remoteReaperTimer);
     if (ipcWatcher) {
       try {

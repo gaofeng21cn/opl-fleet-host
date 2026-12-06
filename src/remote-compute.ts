@@ -1578,3 +1578,88 @@ export async function reapInflightRemoteJobsOnce(stateRoot?: string): Promise<nu
   }
   return reaped;
 }
+
+/**
+ * Fail-open background sync for `~/.local/state/opl-fleet/fuel-plugins/.codexbar-cli-cache.json`.
+ * Runs under `com.opl.agent-daemon` (which holds Full Disk Access) so `OPL Fleet Agent` can read
+ * `codex`, `antigravity`, and `gemini_app` subscription windows without triggering macOS cross-app TCC prompts.
+ */
+export async function refreshFuelQuotaCacheOnce(): Promise<boolean> {
+  const userHome = home();
+  const candidates = [
+    '/opt/homebrew/bin/codexbar',
+    '/usr/local/bin/codexbar',
+    path.join(userHome, '.local/bin/codexbar'),
+    '/Applications/CodexBar.app/Contents/Helpers/CodexBarCLI',
+  ];
+  let codexbarBin: string | undefined;
+  for (const candidate of candidates) {
+    try {
+      fs.accessSync(candidate, fs.constants.X_OK);
+      if (fs.statSync(candidate).isFile()) {
+        codexbarBin = candidate;
+        break;
+      }
+    } catch {
+      // try next candidate
+    }
+  }
+  if (!codexbarBin) return false;
+
+  const res = await run(
+    codexbarBin,
+    ['usage', '--format', 'json'],
+    15_000,
+    2 * 1024 * 1024,
+    undefined,
+    { ...commandEnv(), HOME: userHome, AGY_CLI_DISABLE_AUTO_UPDATE: 'true' },
+    userHome,
+  ).catch(() => null);
+  if (!res || res.stdoutTruncated || !res.stdout.length) return false;
+
+  let freshEntries: unknown;
+  try {
+    freshEntries = JSON.parse(res.stdout.toString('utf8'));
+  } catch {
+    return false;
+  }
+  if (!Array.isArray(freshEntries) || freshEntries.length === 0) return false;
+
+  const cacheDir = path.join(userHome, '.local/state/opl-fleet/fuel-plugins');
+  const cachePath = path.join(cacheDir, '.codexbar-cli-cache.json');
+  let mergedEntries = freshEntries as Fields[];
+  try {
+    const st = fs.statSync(cachePath);
+    if (Date.now() - st.mtimeMs < 45 * 60 * 1000) {
+      const prev = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
+      if (Array.isArray(prev)) {
+        const prevHealthy = new Map<string, Fields>();
+        for (const item of prev) {
+          const obj = object(item);
+          const prov = string(obj.provider);
+          if (prov && !obj.error) prevHealthy.set(prov, obj);
+        }
+        mergedEntries = mergedEntries.map((item) => {
+          const obj = object(item);
+          const prov = string(obj.provider);
+          if (prov && obj.error && prevHealthy.has(prov)) {
+            return prevHealthy.get(prov)!;
+          }
+          return obj;
+        });
+      }
+    }
+  } catch {
+    // ignore missing or unreadable prior cache
+  }
+
+  try {
+    fs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
+    const tmpPath = path.join(cacheDir, `.codexbar-cli-cache.${process.pid}.${randomBytes(4).toString('hex')}.tmp`);
+    fs.writeFileSync(tmpPath, JSON.stringify(mergedEntries), { mode: 0o600 });
+    fs.renameSync(tmpPath, cachePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
