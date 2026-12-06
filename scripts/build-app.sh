@@ -6,6 +6,10 @@ CONFIGURATION="release"
 APP_NAME="OPL Fleet Host.app"
 OUTPUT_PATH="$ROOT_DIR/dist/$APP_NAME"
 SIGNING_IDENTITY="${OPL_SIGNING_IDENTITY:--}"
+EXPLICIT_IDENTITY=0
+if [[ -n "${OPL_SIGNING_IDENTITY:-}" ]]; then
+  EXPLICIT_IDENTITY=1
+fi
 EXPECTED_TEAM_ID="${OPL_EXPECTED_TEAM_ID:-}"
 REQUIRE_DEVELOPER_ID="${OPL_REQUIRE_DEVELOPER_ID:-0}"
 VERSION="$(/usr/bin/plutil -extract version raw -o - "$ROOT_DIR/product-version.json")"
@@ -40,6 +44,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     --identity)
       SIGNING_IDENTITY="$2"
+      EXPLICIT_IDENTITY=1
       shift 2
       ;;
     --version)
@@ -70,6 +75,15 @@ if [[ "$REQUIRE_DEVELOPER_ID" == "1" && "$SIGNING_IDENTITY" == "-" ]]; then
   echo "Developer ID signing is required for this build." >&2
   exit 1
 fi
+
+if (( ! EXPLICIT_IDENTITY )) && [[ "$SIGNING_IDENTITY" == "-" ]]; then
+  DEV_ID_MATCHES="$(/usr/bin/security find-identity -v -p codesigning 2>/dev/null | /usr/bin/sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p' || true)"
+  DEV_ID_COUNT="$(/usr/bin/printf '%s\n' "$DEV_ID_MATCHES" | /usr/bin/grep -c 'Developer ID Application:' || true)"
+  if [[ "$DEV_ID_COUNT" == "1" ]]; then
+    SIGNING_IDENTITY="$(/usr/bin/printf '%s\n' "$DEV_ID_MATCHES" | /usr/bin/head -n 1)"
+  fi
+fi
+echo "[opl-fleet-host] Signing identity: $SIGNING_IDENTITY"
 
 if (( ! EXPLICIT_BUILD_NUMBER )); then
   BUILD_NUMBER="$(compute_monotonic_build_number "$VERSION")"
