@@ -1,12 +1,14 @@
+import fs from 'node:fs';
 import readline from 'node:readline';
+import { fileURLToPath } from 'node:url';
 import { requestDaemon } from './daemon-client.ts';
 import { executeRemoteComputeTool, remoteToolTimeout, remoteTools } from './remote-compute.ts';
 
 type Fields = Record<string, unknown>;
-const serverInfo = { name: 'opl-remote-compute', version: '0.3.5' };
+export const serverInfo = { name: 'opl-remote-compute', version: '0.3.6' };
 let initializedClientCarrier: string | undefined;
 
-function normalizeCarrierName(raw: unknown): string | undefined {
+export function normalizeCarrierName(raw: unknown): string | undefined {
   if (typeof raw !== 'string' || !raw.trim()) return undefined;
   const lower = raw.trim().toLowerCase();
   if (lower.includes('codex')) return 'codex';
@@ -104,7 +106,18 @@ async function handle(line: string) {
   }
 }
 
-const reader = readline.createInterface({ input: process.stdin, terminal: false, crlfDelay: Infinity });
-reader.on('line', (line) => {
-  if (line.trim()) void handle(line);
-});
+function isExecutedDirectly(): boolean {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+if (isExecutedDirectly()) {
+  const reader = readline.createInterface({ input: process.stdin, terminal: false, crlfDelay: Infinity });
+  reader.on('line', (line) => {
+    if (line.trim()) void handle(line);
+  });
+}

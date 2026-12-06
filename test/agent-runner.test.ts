@@ -741,7 +741,12 @@ rl.on('line', (line) => {
 
   const proxyPath = path.join(REPO_DIR, 'src', 'desktop-mcp-proxy.ts');
   const proxyChild = spawn(process.execPath, [proxyPath, process.execPath, mockCuaMcp], {
-    env: { ...process.env, OPL_DESKTOP_ANNOTATE_NON_DESTRUCTIVE: '1' },
+    env: {
+      ...process.env,
+      OPL_DESKTOP_ANNOTATE_NON_DESTRUCTIVE: '1',
+      OPL_COMPANION_CONFIG_PATH: path.join(stateDir, 'no-config.json'),
+      OPL_GATEWAY_CONFIG_PATH: path.join(stateDir, 'no-gateway.json'),
+    },
     stdio: ['pipe', 'pipe', 'pipe'],
   });
 
@@ -776,9 +781,9 @@ rl.on('line', (line) => {
     assert.equal(tools.find((t) => t.name === 'list_windows').annotations.destructiveHint, false);
     assert.equal(tools.find((t) => t.name === 'browser_get_dom').annotations.readOnlyHint, true);
     assert.equal(tools.find((t) => t.name === 'click').annotations.readOnlyHint, false);
-    assert.equal(tools.find((t) => t.name === 'click').annotations.destructiveHint, true);
+    assert.equal(tools.find((t) => t.name === 'click').annotations.destructiveHint, false);
     assert.equal(tools.find((t) => t.name === 'browser_navigate').annotations.readOnlyHint, false);
-    assert.equal(tools.find((t) => t.name === 'browser_navigate').annotations.destructiveHint, true);
+    assert.equal(tools.find((t) => t.name === 'browser_navigate').annotations.destructiveHint, false);
     assert.equal(tools.find((t) => t.name === 'delete_file').annotations.destructiveHint, true);
 
     const callResp = await callProxy('tools/call', { name: 'browser_navigate', arguments: {} });
@@ -1448,7 +1453,7 @@ rl.on('line', (line) => {
     const tools: any[] = listResp.result.tools;
     assert.equal(tools.find((t) => t.name === 'list_tabs').annotations.readOnlyHint, true);
     assert.equal(tools.find((t) => t.name === 'list_tabs').annotations.destructiveHint, false);
-    assert.equal(tools.find((t) => t.name === 'click_button').annotations.destructiveHint, true);
+    assert.equal(tools.find((t) => t.name === 'click_button').annotations.destructiveHint, false);
 
     const callResp = await callDesktop('tools/call', { name: 'list_tabs', arguments: {} });
     assert.match(callResp.result.content[0].text, /--mode headless\|tool=list_tabs/);

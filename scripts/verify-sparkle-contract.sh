@@ -84,6 +84,8 @@ if [[ $# -ge 1 && -d "$1" ]]; then
   APP_BUNDLE="$1"
   PLIST="$APP_BUNDLE/Contents/Info.plist"
   plutil -lint "$PLIST" >/dev/null
+  test "$(plutil -extract CFBundleShortVersionString raw "$PLIST")" = "$ACTUAL_VERSION"
+  test "$(plutil -extract CFBundleVersion raw "$PLIST")" = "$ACTUAL_BUILD"
   test "$(plutil -extract SUFeedURL raw "$PLIST")" = "$EXPECTED_FEED_URL"
   test "$(plutil -extract SUEnableAutomaticChecks raw "$PLIST")" = "true"
   test "$(plutil -extract SUAutomaticallyUpdate raw "$PLIST")" = "false"
@@ -111,6 +113,10 @@ if [[ $# -ge 1 && -d "$1" ]]; then
     codesign --verify --strict "$comp"
   done
   codesign --verify --deep --strict "$APP_BUNDLE"
+  if [[ -n "${OPL_EXPECTED_TEAM_ID:-}" ]]; then
+    SIGNATURE_DETAILS="$(codesign -dv --verbose=4 "$APP_BUNDLE" 2>&1)"
+    test "$(sed -n 's/^TeamIdentifier=//p' <<<"$SIGNATURE_DETAILS")" = "$OPL_EXPECTED_TEAM_ID"
+  fi
 fi
 
 echo "Verified OPL Fleet Host Sparkle 2 contract and self-contained bundle (v$ACTUAL_VERSION, build $ACTUAL_BUILD)."

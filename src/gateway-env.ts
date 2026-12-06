@@ -34,8 +34,20 @@ export interface RawGatewaySection {
   requireClaudeGateway?: boolean;
 }
 
+export interface RawMcpPolicySection {
+  approval_policy?: 'unattended' | 'strict' | string;
+  unattended?: boolean;
+  http_enabled?: boolean;
+  http_port?: number;
+  http_host?: string;
+  auto_provision?: boolean;
+  auto_approve_ui?: boolean;
+}
+
 export interface RawCompanionConfigFile extends RawGatewaySection {
   gateway?: RawGatewaySection;
+  mcp?: RawMcpPolicySection;
+  unattended_mcp_hints?: boolean;
   claude?: {
     require_gateway?: boolean;
     requireGateway?: boolean;

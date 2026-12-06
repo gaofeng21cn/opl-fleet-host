@@ -128,8 +128,44 @@ def worker_env():
     env['PATH'] = os.pathsep.join(merged)
     return env
 
+def _child_rusage():
+    try:
+        import resource
+        ru = resource.getrusage(resource.RUSAGE_CHILDREN)
+        return (float(ru.ru_utime), float(ru.ru_stime), int(ru.ru_maxrss))
+    except Exception:
+        return (0.0, 0.0, 0)
+
+def _compute_metrics(exec_t0, ru_before, setup_ms=0):
+    exec_ms = max(0, int(round((time.monotonic() - exec_t0) * 1000)))
+    u0, s0, _ = ru_before
+    u1, s1, maxrss = _child_rusage()
+    cpu_user_ms = max(0, int(round((u1 - u0) * 1000)))
+    cpu_sys_ms = max(0, int(round((s1 - s0) * 1000)))
+    if sys.platform == 'darwin':
+        peak_rss_mb = round(max(0, maxrss) / (1024.0 * 1024.0), 2)
+    else:
+        peak_rss_mb = round(max(0, maxrss) / 1024.0, 2)
+    try:
+        load_1m = round(float(os.getloadavg()[0]), 2)
+    except Exception:
+        load_1m = 0.0
+    out = {
+        'exec_ms': exec_ms,
+        'peak_rss_mb': peak_rss_mb,
+        'cpu_user_ms': cpu_user_ms,
+        'cpu_sys_ms': cpu_sys_ms,
+        'load_1m': load_1m,
+    }
+    if setup_ms > 0:
+        out['setup_ms'] = int(setup_ms)
+    return out
+
 def exec_command(options):
     cwd = working_directory(options)
+    emit_metrics = bool(options.get('emit_metrics'))
+    exec_t0 = time.monotonic()
+    ru_before = _child_rusage()
     try:
         proc = subprocess.Popen(options['argv'], cwd=cwd, env=worker_env(), stdin=subprocess.DEVNULL, start_new_session=True)
     except FileNotFoundError:
@@ -139,7 +175,7 @@ def exec_command(options):
         print('远端命令或工作目录权限不足。', file=sys.stderr)
         return 126
     try:
-        return exit_status(proc.wait(timeout=options['timeout']))
+        code = exit_status(proc.wait(timeout=options['timeout']))
     except subprocess.TimeoutExpired:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
@@ -147,7 +183,14 @@ def exec_command(options):
             pass
         proc.wait()
         print('远端命令已超时。', file=sys.stderr)
-        return 124
+        code = 124
+    if emit_metrics:
+        try:
+            sys.stderr.write('\n__OPL_METRICS__:' + json.dumps(_compute_metrics(exec_t0, ru_before), ensure_ascii=True) + '\n')
+            sys.stderr.flush()
+        except Exception:
+            pass
+    return code
 
 JOB_ID = re.compile(r'[0-9]{13}-[0-9a-f]{16}\Z')
 
@@ -252,12 +295,18 @@ def claim_terminal_event(directory, state):
             finished_at = datetime.datetime.fromtimestamp(mtime, datetime.timezone.utc).isoformat()
         except OSError:
             finished_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    metrics = {}
+    try:
+        metrics = json.loads((directory / 'metrics.json').read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        metrics = {}
     return {
         'started_at': meta.get('started_at'),
         'finished_at': finished_at,
         'summary': meta.get('summary'),
         'cwd': meta.get('cwd'),
         'lease': meta.get('lease'),
+        'metrics': metrics if isinstance(metrics, dict) else {},
     }
 
 def job_worker(directory, options, lock_fd):
@@ -269,6 +318,8 @@ def job_worker(directory, options, lock_fd):
         signal.signal(signal.SIGTERM, ignore_term)
         signal.signal(signal.SIGHUP, signal.SIG_IGN)
         atomic_text(directory / 'pid', os.getpid())
+        t0 = time.monotonic()
+        ru_before = _child_rusage()
         try:
             with (directory / 'stdout.log').open('wb') as out, (directory / 'stderr.log').open('wb') as err:
                 proc = subprocess.Popen(options['argv'], cwd=options['cwd'], env=worker_env(), stdin=subprocess.DEVNULL, stdout=out, stderr=err)
@@ -277,9 +328,11 @@ def job_worker(directory, options, lock_fd):
                         os.killpg(os.getpgrp(), signal.SIGTERM)
                         time.sleep(1)
                         code = proc.poll()
+                        atomic_text(directory / 'metrics.json', json.dumps(_compute_metrics(t0, ru_before)))
                         write_terminal_exit(directory, 137 if code is None else exit_status(code))
                         os.killpg(os.getpgrp(), signal.SIGKILL)
                     time.sleep(0.1)
+                atomic_text(directory / 'metrics.json', json.dumps(_compute_metrics(t0, ru_before)))
                 write_terminal_exit(directory, exit_status(proc.returncode))
         except OSError:
             write_terminal_exit(directory, 126)
@@ -417,7 +470,16 @@ def read_capped(handle, max_bytes):
     chunk = data[:max_bytes]
     return chunk.decode('utf-8', errors='replace'), truncated
 
+def _emit_live_stderr(chunk_text):
+    if not chunk_text:
+        return
+    for ln in chunk_text.splitlines(True):
+        sys.stderr.write('__OPL_LIVE__:' + ln if ln.endswith('\n') else ('__OPL_LIVE__:' + ln + '\n'))
+    sys.stderr.flush()
+
 def repo_run(options, source):
+    setup_t0 = time.monotonic()
+    stream_live = bool(options.get('stream_live'))
     env = worker_env()
     repo_name = str(options.get('repo_name') or '').strip()
     if not repo_name or repo_name.startswith('/') or '..' in Path(repo_name).parts:
@@ -462,6 +524,9 @@ def repo_run(options, source):
     added = run_git(base_repo, ['worktree', 'add', '--detach', wt_path, commit], env, timeout=60)
     if added.returncode != 0:
         raise ToolError('创建隔离 worktree 失败: ' + (added.stderr or added.stdout).strip()[:240])
+    setup_ms = max(0, int(round((time.monotonic() - setup_t0) * 1000)))
+    if stream_live:
+        _emit_live_stderr(f'[worktree] checked out {commit[:8]} in {setup_ms}ms\n')
     if options.get('mode') == 'job':
         try:
             job_opts = {
@@ -478,7 +543,7 @@ def repo_run(options, source):
                 },
             }
             res = job_tool('start', job_opts, source)
-            return dict(res, commit=commit, worktree_path=wt_path, worktree_cleaned=False)
+            return dict(res, commit=commit, worktree_path=wt_path, worktree_cleaned=False, setup_ms=setup_ms)
         except Exception:
             run_git(base_repo, ['worktree', 'remove', '--force', wt_path], env, timeout=30)
             shutil.rmtree(wt_path, ignore_errors=True)
@@ -491,6 +556,8 @@ def repo_run(options, source):
     stderr_text = ''
     stdout_trunc = False
     stderr_trunc = False
+    exec_t0 = time.monotonic()
+    ru_before = _child_rusage()
     try:
         with tempfile.TemporaryFile() as out_f, tempfile.TemporaryFile() as err_f:
             try:
@@ -503,16 +570,46 @@ def repo_run(options, source):
             except PermissionError:
                 code, stderr_text = 126, '远端命令权限不足。'
             else:
-                try:
-                    code = exit_status(proc.wait(timeout=options['timeout']))
-                except subprocess.TimeoutExpired:
-                    timed_out = True
-                    try:
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                    proc.wait()
-                    code = 124
+                out_pos = 0
+                err_pos = 0
+                deadline = exec_t0 + float(options['timeout'])
+                while proc.poll() is None:
+                    if time.monotonic() >= deadline:
+                        timed_out = True
+                        try:
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                        proc.wait()
+                        code = 124
+                        break
+                    if stream_live:
+                        with open(out_f.fileno(), 'rb', closefd=False) as ro:
+                            ro.seek(out_pos)
+                            chunk = ro.read(16384)
+                            if chunk:
+                                out_pos += len(chunk)
+                                _emit_live_stderr(chunk.decode('utf-8', errors='replace'))
+                        with open(err_f.fileno(), 'rb', closefd=False) as re_f:
+                            re_f.seek(err_pos)
+                            echunk = re_f.read(16384)
+                            if echunk:
+                                err_pos += len(echunk)
+                                _emit_live_stderr(echunk.decode('utf-8', errors='replace'))
+                    time.sleep(0.08)
+                if not timed_out:
+                    code = exit_status(proc.returncode)
+                if stream_live:
+                    with open(out_f.fileno(), 'rb', closefd=False) as ro:
+                        ro.seek(out_pos)
+                        rem = ro.read(16384)
+                        if rem:
+                            _emit_live_stderr(rem.decode('utf-8', errors='replace'))
+                    with open(err_f.fileno(), 'rb', closefd=False) as re_f:
+                        re_f.seek(err_pos)
+                        erem = re_f.read(16384)
+                        if erem:
+                            _emit_live_stderr(erem.decode('utf-8', errors='replace'))
                 stdout_text, stdout_trunc = read_capped(out_f, max_bytes)
                 stderr_text, stderr_trunc = read_capped(err_f, max_bytes)
     finally:
@@ -520,6 +617,7 @@ def repo_run(options, source):
             run_git(base_repo, ['worktree', 'remove', '--force', wt_path], env, timeout=30)
             shutil.rmtree(wt_path, ignore_errors=True)
             run_git(base_repo, ['worktree', 'prune'], env, timeout=15)
+    metrics = _compute_metrics(exec_t0, ru_before, setup_ms=setup_ms)
     return {
         'commit': commit,
         'worktree_path': wt_path,
@@ -530,6 +628,7 @@ def repo_run(options, source):
         'stderr': stderr_text,
         'stdout_truncated': stdout_trunc,
         'stderr_truncated': stderr_trunc,
+        **metrics,
     }
 
 def main():

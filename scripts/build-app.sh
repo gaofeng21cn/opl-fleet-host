@@ -133,10 +133,10 @@ RENDERER_BIN="$ICON_TMP_DIR/render-icon"
 for ts_file in "$ROOT_DIR"/src/*.ts; do
   ditto "$ts_file" "$COMPANION_DIR/src/${ts_file:t}"
 done
-for bin_name in agent-daemon.sh agent-runner-mcp.sh remote-compute-mcp.sh desktop-mcp.sh lib-node.sh doctor.ts codex-thread-sync.ts; do
+for bin_name in agent-daemon.sh agent-runner-mcp.sh remote-compute-mcp.sh desktop-mcp.sh fleet-mcp.sh lib-node.sh doctor.ts mcp-setup.ts codex-thread-sync.ts; do
   ditto "$ROOT_DIR/bin/$bin_name" "$COMPANION_DIR/bin/$bin_name"
 done
-chmod 755 "$COMPANION_DIR/bin"/*.sh
+chmod 755 "$COMPANION_DIR/bin"/*.sh "$COMPANION_DIR/bin"/*.ts
 for profile_file in "$ROOT_DIR"/profiles/*.md; do
   ditto "$profile_file" "$COMPANION_DIR/profiles/${profile_file:t}"
 done
@@ -229,5 +229,6 @@ if (( INSTALL_APP )); then
   ln -sfn "$TARGET/Contents/Resources/companion/bin/desktop-mcp.sh" "$LOCAL_BIN_DIR/opl-desktop-mcp"
   ln -sfn "$TARGET/Contents/Resources/companion/bin/agent-runner-mcp.sh" "$LOCAL_BIN_DIR/opl-agent-runner-mcp"
   ln -sfn "$TARGET/Contents/Resources/companion/bin/remote-compute-mcp.sh" "$LOCAL_BIN_DIR/opl-remote-compute-mcp"
+  ln -sfn "$TARGET/Contents/Resources/companion/bin/fleet-mcp.sh" "$LOCAL_BIN_DIR/opl-fleet-mcp"
   echo "[opl-fleet-host] Linked space-free MCP commands in $LOCAL_BIN_DIR"
 fi

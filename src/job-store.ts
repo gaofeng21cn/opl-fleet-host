@@ -6,6 +6,8 @@ import { execFileSync, spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { resolveBackendCommand, resolveExecutable } from './backends.ts';
 import { resolveBackendGatewayOverrides } from './gateway-env.ts';
+import { matrixBus } from './matrix-bus.ts';
+import { classifyTaskCategory } from './task-telemetry.ts';
 import {
   CodexAppServerClient,
   formatThreadUri,
@@ -557,8 +559,26 @@ export class JobManager {
     this.children.set(id, child);
     this._persistMeta(job);
 
-    child.stdout?.on('data', (chunk: Buffer | string) => logStream.write(chunk));
-    child.stderr?.on('data', (chunk: Buffer | string) => logStream.write(chunk));
+    const localNodeName = os.hostname().split('.')[0] || 'local';
+    matrixBus.startPane({
+      paneId: id,
+      executedOn: localNodeName,
+      routeChannel: 'agent_runner',
+      originCarrier: backend,
+      originContext: path.basename(workdir),
+      taskCategory: classifyTaskCategory(job.prompt_preview, { cwd: workdir }),
+      commandSummary: `[${backend}] ${job.prompt_preview}`,
+      startedAt: job.started_at,
+    });
+
+    child.stdout?.on('data', (chunk: Buffer | string) => {
+      logStream.write(chunk);
+      matrixBus.appendChunk(id, 'stdout', typeof chunk === 'string' ? chunk : chunk.toString('utf8'));
+    });
+    child.stderr?.on('data', (chunk: Buffer | string) => {
+      logStream.write(chunk);
+      matrixBus.appendChunk(id, 'stderr', typeof chunk === 'string' ? chunk : chunk.toString('utf8'));
+    });
     if (typeof cmd.stdin === 'string') {
       child.stdin?.end(cmd.stdin);
     }
@@ -580,6 +600,8 @@ export class JobManager {
       job.error = err.message;
       job.finished_at = new Date().toISOString();
       logStream.write(`\n[opl-companion error] ${err.message}\n`);
+      matrixBus.appendChunk(id, 'stderr', `\n[opl-companion error] ${err.message}\n`);
+      matrixBus.completePane({ paneId: id, status: 'failed', exitCode: 1, finishedAt: job.finished_at });
       logStream.end();
       this.children.delete(id);
       this._persistMeta(job);
@@ -594,6 +616,15 @@ export class JobManager {
       if (job.status === 'running') {
         job.status = code === 0 ? 'completed' : 'failed';
       }
+      const termStatus =
+        job.status === 'completed'
+          ? 'completed'
+          : job.status === 'timed_out'
+            ? 'timed_out'
+            : job.status === 'cancelled'
+              ? 'cancelled'
+              : 'failed';
+      matrixBus.completePane({ paneId: id, status: termStatus, exitCode: code, finishedAt: job.finished_at });
       job.git_summary = safeGitSummary(job.workdir);
       logStream.end();
       this.children.delete(id);
@@ -624,6 +655,18 @@ export class JobManager {
     this.appServerRunners.set(job.id, runnerState);
     this._persistMeta(job);
 
+    const localNodeName = os.hostname().split('.')[0] || 'local';
+    matrixBus.startPane({
+      paneId: job.id,
+      executedOn: localNodeName,
+      routeChannel: 'codex_app_server',
+      originCarrier: 'codex',
+      originContext: path.basename(job.workdir),
+      taskCategory: classifyTaskCategory(job.prompt_preview, { cwd: job.workdir }),
+      commandSummary: `[codex] ${job.prompt_preview}`,
+      startedAt: job.started_at,
+    });
+
     if (effectiveTimeoutMs !== null) {
       const timer = setTimeout(() => {
         if (job.status === 'running') {
@@ -644,7 +687,10 @@ export class JobManager {
           model: job.model || undefined,
           reasoningEffort: job.reasoning_effort || undefined,
           sandbox: job.sandbox || 'workspace-write',
-          onLog: (chunk) => logStream.write(chunk),
+          onLog: (chunk) => {
+            logStream.write(chunk);
+            matrixBus.appendChunk(job.id, 'stdout', typeof chunk === 'string' ? chunk : String(chunk));
+          },
           onThreadBound: ({ threadId, threadUri, turnId }) => {
             if (client.process?.pid) job.pid = client.process.pid;
             if (threadId) job.thread_id = threadId;
@@ -716,6 +762,20 @@ export class JobManager {
       } finally {
         this._clearTimer(job.id);
         job.finished_at = job.finished_at || new Date().toISOString();
+        const termStatus =
+          job.status === 'completed'
+            ? 'completed'
+            : job.status === 'timed_out'
+              ? 'timed_out'
+              : job.status === 'cancelled'
+                ? 'cancelled'
+                : 'failed';
+        matrixBus.completePane({
+          paneId: job.id,
+          status: termStatus,
+          exitCode: job.exit_code,
+          finishedAt: job.finished_at,
+        });
         job.git_summary = safeGitSummary(job.workdir);
         this.appServerRunners.delete(job.id);
         logStream.end();
