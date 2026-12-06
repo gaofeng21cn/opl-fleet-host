@@ -261,6 +261,40 @@ private struct HostExtraDiagnosticsView: View {
     }
 }
 
+private final class DrainPidBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var pid: Int32?
+
+    func set(_ newPid: Int32?) {
+        lock.lock()
+        pid = newPid
+        lock.unlock()
+    }
+
+    func clear(matching expectedPid: Int32) {
+        lock.lock()
+        if pid == expectedPid {
+            pid = nil
+        }
+        lock.unlock()
+    }
+
+    func terminateIfRunning(matching expectedPid: Int32? = nil) {
+        lock.lock()
+        let current = pid
+        if current != nil, expectedPid == nil || current == expectedPid {
+            pid = nil
+        } else {
+            lock.unlock()
+            return
+        }
+        lock.unlock()
+        if let current, current > 0 {
+            kill(current, SIGTERM)
+        }
+    }
+}
+
 @MainActor
 final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuItemValidation {
     private var statusItem: NSStatusItem?
@@ -274,6 +308,7 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
     private var bridgeWatcher: FleetBridgeDirectoryWatcher?
     private var stateDirWatcher: HostStateDirectoryWatcher?
     private var isDrainingGateway = false
+    private let gatewayDrainPid = DrainPidBox()
     private var hostedDaemon: Process?
     private var hostedDaemonPid: Int32?
     private var daemonStartedAt: Date?
@@ -483,6 +518,7 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         }
         hostedDaemon = nil
         hostedDaemonPid = nil
+        gatewayDrainPid.terminateIfRunning()
     }
 
     private func ensurePeerBridgeCompanionsHydrated() {
@@ -500,7 +536,9 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         if slots[.link] == nil && !linkRunning {
             launchInstalledApp(named: ["OPL Fleet Link.app"], activates: false)
         }
-        triggerHeadlessGatewayDrain(force: true)
+        if slots[.gateway] == nil || bridgeBus.hasPendingActions(for: .gateway) {
+            triggerHeadlessGatewayDrain(force: slots[.gateway] == nil)
+        }
     }
 
     private func triggerHeadlessGatewayDrain(force: Bool = false) {
@@ -518,6 +556,7 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
             return
         }
         isDrainingGateway = true
+        let pidBox = gatewayDrainPid
         Task { [weak self] in
             let drainedOk = await Task.detached(priority: .userInitiated) {
                 let proc = Process()
@@ -526,7 +565,17 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
                 proc.standardOutput = FileHandle.nullDevice
                 proc.standardError = FileHandle.nullDevice
                 let didLaunch = (try? proc.run()) != nil
-                if didLaunch { proc.waitUntilExit() }
+                if didLaunch {
+                    let childPid = proc.processIdentifier
+                    pidBox.set(childPid)
+                    let watchdog = DispatchWorkItem {
+                        pidBox.terminateIfRunning(matching: childPid)
+                    }
+                    DispatchQueue.global().asyncAfter(deadline: .now() + 15, execute: watchdog)
+                    proc.waitUntilExit()
+                    watchdog.cancel()
+                    pidBox.clear(matching: childPid)
+                }
                 return didLaunch && proc.terminationStatus == 0
             }.value
             guard let self else { return }
