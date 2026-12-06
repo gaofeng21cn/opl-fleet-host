@@ -518,18 +518,20 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
             return
         }
         isDrainingGateway = true
-        Task.detached(priority: .userInitiated) { [weak self] in
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: binPath)
-            proc.arguments = ["--drain-bridge-once"]
-            proc.standardOutput = FileHandle.nullDevice
-            proc.standardError = FileHandle.nullDevice
-            let didLaunch = (try? proc.run()) != nil
-            if didLaunch { proc.waitUntilExit() }
-            await MainActor.run {
-                self?.isDrainingGateway = false
-                self?.refreshStatusAsync(checkFdaPrompt: false, bridgeEvent: true, drainGateway: didLaunch && proc.terminationStatus == 0)
-            }
+        Task { [weak self] in
+            let drainedOk = await Task.detached(priority: .userInitiated) {
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: binPath)
+                proc.arguments = ["--drain-bridge-once"]
+                proc.standardOutput = FileHandle.nullDevice
+                proc.standardError = FileHandle.nullDevice
+                let didLaunch = (try? proc.run()) != nil
+                if didLaunch { proc.waitUntilExit() }
+                return didLaunch && proc.terminationStatus == 0
+            }.value
+            guard let self else { return }
+            self.isDrainingGateway = false
+            self.refreshStatusAsync(checkFdaPrompt: false, bridgeEvent: true, drainGateway: drainedOk)
         }
     }
 
@@ -684,71 +686,73 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         let stateDir = self.stateDir
         let home = NSHomeDirectory()
 
-        Task.detached(priority: .userInitiated) { [weak self] in
-            guard let nodeResolved = Self.resolveNodeBinary() else {
-                await MainActor.run {
-                    self?.lastStartError = "未找到兼容的 Node.js，无法保存节点修改"
-                    self?.refreshStatusAsync(checkFdaPrompt: false)
+        Task { [weak self] in
+            let outcome: (missingNode: Bool, ok: Bool, errText: String) = await Task.detached(priority: .userInitiated) {
+                guard let nodeResolved = Self.resolveNodeBinary() else {
+                    return (true, false, "")
                 }
+
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: nodeResolved.path)
+                let inlineScript = """
+                import { updateFleetNodeIdentity } from './src/remote-compute.ts';
+                const args = {
+                  node_id: process.env.OPL_TARGET_NODE_ID,
+                  new_node_id: process.env.OPL_TARGET_NEW_NODE_ID,
+                  ...(process.env.OPL_TARGET_DISPLAY_NAME ? { display_name: process.env.OPL_TARGET_DISPLAY_NAME } : {}),
+                };
+                try {
+                  await updateFleetNodeIdentity(args, process.env.OPL_BRIDGE_STATE_DIR);
+                } catch (err) {
+                  process.stderr.write((err instanceof Error ? err.message : String(err)) + '\\n');
+                  process.exit(1);
+                }
+                """
+                proc.arguments = nodeResolved.tsFlags + ["--input-type=module", "-e", inlineScript]
+                proc.currentDirectoryURL = URL(fileURLWithPath: runtimeDir)
+
+                var env = ProcessInfo.processInfo.environment
+                env["HOME"] = home
+                env["OPL_USER_HOME"] = home
+                env["OPL_BRIDGE_STATE_DIR"] = stateDir
+                env["OPL_TARGET_NODE_ID"] = nodeId
+                env["OPL_TARGET_NEW_NODE_ID"] = newNodeId
+                if let displayName, !displayName.isEmpty {
+                    env["OPL_TARGET_DISPLAY_NAME"] = displayName
+                }
+                env["PATH"] = "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:\(env["PATH"] ?? "")"
+                proc.environment = env
+
+                let errPipe = Pipe()
+                proc.standardOutput = FileHandle.nullDevice
+                proc.standardError = errPipe
+
+                let launched = (try? proc.run()) != nil
+                if launched {
+                    proc.waitUntilExit()
+                }
+                let errText = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                return (false, launched && proc.terminationStatus == 0, errText)
+            }.value
+
+            guard let self else { return }
+            if outcome.missingNode {
+                self.lastStartError = "未找到兼容的 Node.js，无法保存节点修改"
+                self.refreshStatusAsync(checkFdaPrompt: false)
                 return
             }
-
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: nodeResolved.path)
-            let inlineScript = """
-            import { updateFleetNodeIdentity } from './src/remote-compute.ts';
-            const args = {
-              node_id: process.env.OPL_TARGET_NODE_ID,
-              new_node_id: process.env.OPL_TARGET_NEW_NODE_ID,
-              ...(process.env.OPL_TARGET_DISPLAY_NAME ? { display_name: process.env.OPL_TARGET_DISPLAY_NAME } : {}),
-            };
-            try {
-              await updateFleetNodeIdentity(args, process.env.OPL_BRIDGE_STATE_DIR);
-            } catch (err) {
-              process.stderr.write((err instanceof Error ? err.message : String(err)) + '\\n');
-              process.exit(1);
+            if !outcome.ok {
+                let msg = outcome.errText.isEmpty ? "保存节点名称或 ID 失败" : outcome.errText
+                FleetBridgeNotificationRouter.shared.post(
+                    dedupKey: "node-identity-err-\(Date().timeIntervalSince1970)",
+                    category: .flowAttention,
+                    title: "节点修改未生效",
+                    subtitle: nodeId,
+                    body: msg
+                )
             }
-            """
-            proc.arguments = nodeResolved.tsFlags + ["--input-type=module", "-e", inlineScript]
-            proc.currentDirectoryURL = URL(fileURLWithPath: runtimeDir)
-
-            var env = ProcessInfo.processInfo.environment
-            env["HOME"] = home
-            env["OPL_USER_HOME"] = home
-            env["OPL_BRIDGE_STATE_DIR"] = stateDir
-            env["OPL_TARGET_NODE_ID"] = nodeId
-            env["OPL_TARGET_NEW_NODE_ID"] = newNodeId
-            if let displayName, !displayName.isEmpty {
-                env["OPL_TARGET_DISPLAY_NAME"] = displayName
-            }
-            env["PATH"] = "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:\(env["PATH"] ?? "")"
-            proc.environment = env
-
-            let errPipe = Pipe()
-            proc.standardOutput = FileHandle.nullDevice
-            proc.standardError = errPipe
-
-            let launched = (try? proc.run()) != nil
-            if launched {
-                proc.waitUntilExit()
-            }
-            let errText = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
-                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-
-            await MainActor.run {
-                guard let self else { return }
-                if !launched || proc.terminationStatus != 0 {
-                    let msg = errText.isEmpty ? "保存节点名称或 ID 失败" : errText
-                    FleetBridgeNotificationRouter.shared.post(
-                        dedupKey: "node-identity-err-\(Date().timeIntervalSince1970)",
-                        category: .flowAttention,
-                        title: "节点修改未生效",
-                        subtitle: nodeId,
-                        body: msg
-                    )
-                }
-                self.refreshStatusAsync(checkFdaPrompt: false)
-            }
+            self.refreshStatusAsync(checkFdaPrompt: false)
         }
     }
 
