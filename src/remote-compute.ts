@@ -46,7 +46,25 @@ interface Host {
   power: Fields;
   powerKind: PowerKind;
   fleetSleep: boolean;
+  wakeTimeoutSec: number;
+  wakeScope: string;
   roots?: string[];
+}
+
+interface WakeGuardRecord {
+  scope: string;
+  hostId: string;
+  powerKind: PowerKind;
+  startedAtMs: number;
+  bootWindowUntilMs: number;
+  inFlight: boolean;
+  settledOnline: boolean;
+}
+
+const activeWakes = new Map<string, WakeGuardRecord>();
+
+export function resetWakeGuardForTests() {
+  activeWakes.clear();
 }
 
 interface LeaseHandle {
@@ -58,7 +76,7 @@ interface LeaseHandle {
 }
 
 interface HostSelectionInfo {
-  selected_by: 'opl_fleet' | 'registry_fallback';
+  selected_by: 'opl_fleet' | 'registry_fallback' | 'explicit_host';
   score: number;
   selection_status: string;
   woken: boolean;
@@ -154,6 +172,15 @@ function loadRegistry() {
       : fromFleet && fleetPower.kind === 'wol' ? 'wol'
       : fromFleet && (fleetSleep || string(fleetPower.kind)) ? 'opl_fleet'
       : 'none';
+    const rawWakeTimeout = fleetPower.wake_timeout_seconds;
+    const wakeTimeoutSec = typeof rawWakeTimeout === 'number'
+      && Number.isSafeInteger(rawWakeTimeout)
+      && rawWakeTimeout >= 10
+      && rawWakeTimeout <= 600
+      ? rawWakeTimeout
+      : powerKind === 'wol'
+        ? 90
+        : 60;
     const roots = strings(override.allowed_remote_roots);
     if (override.allowed_remote_roots !== undefined && !roots) continue;
     hosts.set(id, {
@@ -165,6 +192,8 @@ function loadRegistry() {
       power,
       powerKind,
       fleetSleep,
+      wakeTimeoutSec,
+      wakeScope: routesPath,
       roots,
     });
   }
@@ -366,7 +395,7 @@ export async function executeRemoteComputeTool(name: string, rawArgs: unknown = 
   }
   const allowAuto = name === 'remote_exec' || name === 'remote_job_start' || name === 'remote_repo_run';
   const { host, selection } = await resolveTargetHost(hosts, args, allowAuto);
-  if (name === 'remote_host_power') return hostPower(host, args);
+  if (name === 'remote_host_power') return hostPower(host, args, hosts);
 
   const cwd = optionalString(args.cwd, 'cwd');
   const requires = args.requires === undefined ? [] : stringList(args.requires, 'requires');
@@ -1290,12 +1319,14 @@ async function resolveTargetHost(
   allowAuto: boolean,
 ): Promise<{ host: Host; selection?: HostSelectionInfo }> {
   const id = string(args.host);
+  if (args.allow_wake !== undefined && typeof args.allow_wake !== 'boolean') {
+    throw new Error('allow_wake 必须是布尔值。');
+  }
+  const allowWake = args.allow_wake === true;
+  const hasExplicitWakeWait = args.wake_wait_sec !== undefined;
+  const requestedWakeWait = hasExplicitWakeWait ? integer(args.wake_wait_sec, 90, 0, 600, 'wake_wait_sec') : undefined;
+
   if (allowAuto && id === 'auto') {
-    if (args.allow_wake !== undefined && typeof args.allow_wake !== 'boolean') {
-      throw new Error('allow_wake 必须是布尔值。');
-    }
-    const allowWake = args.allow_wake === true;
-    const wakeWaitSec = integer(args.wake_wait_sec, 60, 0, 600, 'wake_wait_sec');
     const ranked = await selectRemoteHost(hosts, {
       ...args,
       include_wakeable: allowWake || args.include_wakeable === true,
@@ -1324,12 +1355,36 @@ async function resolveTargetHost(
       for (const candidate of ranked.candidates) {
         const host = hosts.get(candidate.host_id);
         if (!host || !['wol', 'gcp_instance'].includes(host.powerKind)) continue;
+        const effectiveWait = requestedWakeWait ?? host.wakeTimeoutSec;
+        let stopCascadeError: string | null = null;
         try {
           const wakeStartMs = Date.now();
-          const woken = await hostPower(host, { action: 'wake', wait_sec: wakeWaitSec });
+          const woken = await hostPower(
+            host,
+            { action: 'wake', wait_sec: effectiveWait, ...(args.force !== undefined ? { force: args.force } : {}) },
+            hosts,
+          );
           const wokenOnline = ('online' in woken && woken.online === true)
-            || (wakeWaitSec === 0 && (await probeSsh(host, 4000)).online);
+            || (effectiveWait === 0 && (await probeSsh(host, 4000)).online);
           if (wokenOnline) {
+            return {
+              host,
+              selection: {
+                selected_by: ranked.source,
+                score: candidate.score,
+                selection_status: string(candidate.selection_status) ?? 'wakeable',
+                woken: true,
+                wake_ms: Math.max(0, Date.now() - wakeStartMs),
+                ...(ranked.auto_prefer_applied ? { auto_prefer_applied: true, effective_prefer: ranked.effective_prefer } : {}),
+              },
+            };
+          }
+          if (woken.skipped_reason) {
+            stopCascadeError = string(woken.message) || `已阻止自动唤醒备用机 ${host.id}（${String(woken.skipped_reason)}）。`;
+          } else if (woken.still_booting_possible === true) {
+            stopCascadeError = string(woken.hint)
+              || `主机 ${host.id} 已发送 WoL 魔术包，可能仍在冷启动窗口内，请用 remote_host_power(action="status") 复查后再决定是否切换备用机。`;
+          } else if ((await probeSsh(host, 3000)).online) {
             return {
               host,
               selection: {
@@ -1345,6 +1400,9 @@ async function resolveTargetHost(
         } catch {
           // Try next wakeable candidate.
         }
+        if (stopCascadeError) {
+          throw new Error(stopCascadeError);
+        }
       }
       throw new Error('自动选机未能唤醒在线的远端主机。');
     }
@@ -1352,6 +1410,41 @@ async function resolveTargetHost(
   }
   const host = id && HOST_ID.test(id) && !isIP(id) ? hosts.get(id) : undefined;
   if (!host) throw new Error('host 必须是已批准且启用的 host_id。');
+  if (allowAuto && allowWake) {
+    const probe = await probeSsh(host, 4000);
+    if (probe.online) return { host };
+    if (!['wol', 'gcp_instance'].includes(host.powerKind)) {
+      throw new Error(`目标主机 ${host.id} 当前离线且未配置自动唤醒。`);
+    }
+    const effectiveWait = requestedWakeWait ?? host.wakeTimeoutSec;
+    const wakeStartMs = Date.now();
+    const woken = await hostPower(
+      host,
+      { action: 'wake', wait_sec: effectiveWait, ...(args.force !== undefined ? { force: args.force } : {}) },
+      hosts,
+    );
+    const wokenOnline = ('online' in woken && woken.online === true)
+      || (effectiveWait === 0 && (await probeSsh(host, 4000)).online);
+    if (wokenOnline) {
+      return {
+        host,
+        selection: {
+          selected_by: 'explicit_host',
+          score: 0,
+          selection_status: 'wakeable',
+          woken: true,
+          wake_ms: Math.max(0, Date.now() - wakeStartMs),
+        },
+      };
+    }
+    if (woken.skipped_reason) {
+      throw new Error(string(woken.message) || `已阻止唤醒 ${host.id}（${String(woken.skipped_reason)}）。`);
+    }
+    throw new Error(
+      string(woken.hint)
+      || `主机 ${host.id} 已发送唤醒指令但暂未就绪；请先用 remote_host_power(action="status") 复查，切勿顺手唤醒备用机。`,
+    );
+  }
   return { host };
 }
 
@@ -1883,42 +1976,205 @@ async function waitForSsh(host: Host, seconds: number) {
   return state;
 }
 
-async function hostPower(host: Host, args: Fields) {
+async function hostPower(host: Host, args: Fields, allHosts?: Map<string, Host>): Promise<Fields> {
   const { action } = args;
   if (action !== 'status' && action !== 'wake' && action !== 'stop') throw new Error('action 必须是 status、wake 或 stop。');
-  const wait = integer(args.wait_sec, 60, 0, 600, 'wait_sec');
+  if (args.force !== undefined && typeof args.force !== 'boolean') {
+    throw new Error('force 必须是布尔值。');
+  }
+  const force = args.force === true;
+  const wakeKey = `${host.wakeScope}::${host.id}`;
+  const bootWindowSec = host.wakeTimeoutSec;
+  const wait = args.wait_sec === undefined ? bootWindowSec : integer(args.wait_sec, bootWindowSec, 0, 600, 'wait_sec');
   const metadata = { host_id: host.id, action, power_kind: host.powerKind };
   const usesGcp = host.powerKind === 'gcp_instance';
   if (action === 'status') {
     const [sshStatus, peers, cloud] = await Promise.all([
       probeSsh(host), readTailscale(), usesGcp ? gcloud(host, 'describe', 12_000).catch(() => null) : null,
     ]);
+    const rec = activeWakes.get(wakeKey);
+    if (rec && sshStatus.online) {
+      rec.settledOnline = true;
+      rec.bootWindowUntilMs = Math.max(rec.bootWindowUntilMs, Date.now() + 30_000);
+    }
     const cloudState = cloud?.stdout.toString().trim() ?? '';
     const cloudStatus = cloud?.code === 0 && /^[A-Z][A-Z_]{0,39}$/.test(cloudState) ? cloudState : null;
     return { ...metadata, ...sshStatus, tailscale_online: tailscaleOnline(host, peers),
       ...(usesGcp ? { gcp_status: cloudStatus, ...(cloudStatus ? {} : { warning: '无法从 gcloud 获取虚拟机状态。' }) } : {}),
     };
   }
-  if (usesGcp) {
-    const result = await gcloud(host, action === 'wake' ? 'start' : 'stop', action === 'wake' ? 25_000 : 120_000);
-    if (result.missing) throw new Error('宿主机无法启动 gcloud。');
-    if (result.code !== 0) throw new Error(result.timedOut ? 'GCP 电源操作超时，请先查询状态。'
-      : 'gcloud 电源操作失败（退出码 ' + result.code + '）。');
-  } else if (action === 'wake' && host.powerKind === 'wol') {
-    await fleetPower(host, 'wake');
-  } else if (action === 'stop' && host.fleetSleep && ['wol', 'opl_fleet'].includes(host.powerKind)) {
-    await fleetPower(host, 'sleep');
-  } else {
+  if (action === 'stop') {
+    if (usesGcp) {
+      const result = await gcloud(host, 'stop', 120_000);
+      if (result.missing) throw new Error('宿主机无法启动 gcloud。');
+      if (result.code !== 0) throw new Error(result.timedOut ? 'GCP 电源操作超时，请先查询状态。'
+        : 'gcloud 电源操作失败（退出码 ' + result.code + '）。');
+    } else if (host.fleetSleep && ['wol', 'opl_fleet'].includes(host.powerKind)) {
+      await fleetPower(host, 'sleep');
+    } else {
+      throw new Error('该主机未配置此电源操作。');
+    }
+    activeWakes.delete(wakeKey);
+    return { ...metadata, triggered: true };
+  }
+  if (!usesGcp && host.powerKind !== 'wol') {
     throw new Error('该主机未配置此电源操作。');
   }
-  if (action === 'stop' || wait === 0) return { ...metadata, triggered: true };
+
+  const now = Date.now();
+  for (const [key, rec] of activeWakes.entries()) {
+    if (!rec.inFlight && now >= rec.bootWindowUntilMs) {
+      activeWakes.delete(key);
+    }
+  }
+
+  if (host.powerKind === 'wol' && !force) {
+    for (const other of activeWakes.values()) {
+      if (other.scope !== host.wakeScope || other.hostId === host.id || other.powerKind !== 'wol') continue;
+      const remainingBootWindowSec = Math.max(0, Math.ceil((other.bootWindowUntilMs - now) / 1000));
+      if (other.inFlight) {
+        return {
+          ...metadata,
+          triggered: false,
+          online: false,
+          skipped_reason: 'other_host_wake_in_progress',
+          active_wake_host: other.hostId,
+          ...(remainingBootWindowSec > 0 ? { remaining_boot_window_sec: remainingBootWindowSec } : {}),
+          message: `主机 ${other.hostId} 正在执行 WoL 唤醒，已阻止同轮并行唤醒备用机 ${host.id}；请先等待原主机并做 status 复查（确需同时开启多台主机请显式传 force=true）。`,
+        };
+      }
+      if (now < other.bootWindowUntilMs) {
+        if (!other.settledOnline) {
+          const otherHost = allHosts?.get(other.hostId);
+          if (otherHost && (await probeSsh(otherHost, 3000)).online) {
+            other.settledOnline = true;
+          }
+        }
+        if (other.settledOnline) {
+          return {
+            ...metadata,
+            triggered: false,
+            online: false,
+            skipped_reason: 'other_host_just_woke_online',
+            active_wake_host: other.hostId,
+            active_wake_online: true,
+            message: `主目标主机 ${other.hostId} 刚刚唤醒并已在线，已阻止并发/顺手唤醒备用机 ${host.id}；若确需同时开启多台主机请显式传 force=true。`,
+          };
+        }
+        return {
+          ...metadata,
+          triggered: false,
+          online: false,
+          skipped_reason: 'other_host_wake_boot_window',
+          active_wake_host: other.hostId,
+          active_wake_online: false,
+          remaining_boot_window_sec: remainingBootWindowSec,
+          message: `主机 ${other.hostId} 仍处于 WoL 冷启动窗口内（剩余约 ${remainingBootWindowSec}s），已阻止并行唤醒备用机 ${host.id}；请先等待并用 action="status" 复查原主机（确需同时开启多台主机请显式传 force=true）。`,
+        };
+      }
+    }
+
+    const existing = activeWakes.get(wakeKey);
+    if (existing && (existing.inFlight || (wait > 0 && now < existing.bootWindowUntilMs))) {
+      if (wait === 0) {
+        return {
+          ...metadata,
+          triggered: false,
+          already_waking: true,
+          boot_window_sec: bootWindowSec,
+          message: `主机 ${host.id} 已处于 WoL 冷启动窗口内，无需重复发送魔术包。`,
+        };
+      }
+      const state = await waitForSsh(host, wait);
+      if (state.online) {
+        existing.settledOnline = true;
+        existing.bootWindowUntilMs = Math.max(existing.bootWindowUntilMs, Date.now() + 30_000);
+        return { ...metadata, triggered: false, already_waking: true, ...state, timed_out: false };
+      }
+      const remainingBootSec = Math.max(0, Math.ceil((existing.bootWindowUntilMs - Date.now()) / 1000));
+      return {
+        ...metadata,
+        triggered: false,
+        already_waking: true,
+        ...state,
+        timed_out: true,
+        boot_window_sec: bootWindowSec,
+        ...(remainingBootSec > 0
+          ? {
+              still_booting_possible: true,
+              remaining_boot_window_sec: remainingBootSec,
+              hint: `主机 ${host.id} 仍在 ${bootWindowSec}s 冷启动窗口内（剩余约 ${remainingBootSec}s），请用 remote_host_power(action="status") 复查，切勿顺手唤醒备用机。`,
+            }
+          : {}),
+      };
+    }
+  }
+
+  const record: WakeGuardRecord = {
+    scope: host.wakeScope,
+    hostId: host.id,
+    powerKind: host.powerKind,
+    startedAtMs: now,
+    bootWindowUntilMs: now + Math.max(wait, bootWindowSec) * 1000,
+    inFlight: true,
+    settledOnline: false,
+  };
+  if (host.powerKind === 'wol') {
+    activeWakes.set(wakeKey, record);
+  }
+  try {
+    if (usesGcp) {
+      const result = await gcloud(host, 'start', 25_000);
+      if (result.missing) throw new Error('宿主机无法启动 gcloud。');
+      if (result.code !== 0) throw new Error(result.timedOut ? 'GCP 电源操作超时，请先查询状态。'
+        : 'gcloud 电源操作失败（退出码 ' + result.code + '）。');
+    } else {
+      await fleetPower(host, 'wake');
+    }
+  } catch (err) {
+    if (host.powerKind === 'wol') activeWakes.delete(wakeKey);
+    throw err;
+  } finally {
+    record.inFlight = false;
+  }
+
+  if (wait === 0) {
+    return {
+      ...metadata,
+      triggered: true,
+      ...(host.powerKind === 'wol' ? { boot_window_sec: bootWindowSec } : {}),
+    };
+  }
   const state = await waitForSsh(host, wait);
-  return { ...metadata, triggered: true, ...state, timed_out: !state.online };
+  if (state.online) {
+    if (host.powerKind === 'wol') {
+      record.settledOnline = true;
+      record.bootWindowUntilMs = Math.max(record.bootWindowUntilMs, Date.now() + 30_000);
+    }
+    return { ...metadata, triggered: true, ...state, timed_out: false };
+  }
+  const remainingBootSec = host.powerKind === 'wol'
+    ? Math.max(0, Math.ceil((record.bootWindowUntilMs - Date.now()) / 1000))
+    : 0;
+  return {
+    ...metadata,
+    triggered: true,
+    ...state,
+    timed_out: true,
+    ...(host.powerKind === 'wol' ? { boot_window_sec: bootWindowSec } : {}),
+    ...(remainingBootSec > 0
+      ? {
+          still_booting_possible: true,
+          remaining_boot_window_sec: remainingBootSec,
+          hint: `主机 ${host.id} 已发送 WoL 魔术包，可能仍在 ${bootWindowSec}s 冷启动窗口内（剩余约 ${remainingBootSec}s），请先用 remote_host_power(action="status") 复查，切勿并发唤醒备用机。`,
+        }
+      : {}),
+  };
 }
 
 export function remoteToolTimeout(name: string, args: Fields): number {
-  const wakeExtra = args.host === 'auto' && args.allow_wake === true
-    ? (integer(args.wake_wait_sec, 60, 0, 600, 'wake_wait_sec') + 20) * 1000
+  const wakeExtra = args.allow_wake === true
+    ? (integer(args.wake_wait_sec, 90, 0, 600, 'wake_wait_sec') + 20) * 1000
     : 0;
   const autoLease = (name === 'remote_repo_run' || name === 'remote_job_start')
     && args.host === 'auto' && args.acquire_lease !== false;
@@ -1931,7 +2187,7 @@ export function remoteToolTimeout(name: string, args: Fields): number {
   }
   if (name === 'remote_job_start') return 40_000 + wakeExtra + leaseExtra;
   if (name === 'remote_host_power' && args.action === 'wake') {
-    return (integer(args.wait_sec, 60, 0, 600, 'wait_sec') + 35) * 1000;
+    return (integer(args.wait_sec, 90, 0, 600, 'wait_sec') + 35) * 1000;
   }
   return name === 'remote_host_power' && args.action === 'stop' ? 130_000 : 40_000;
 }
@@ -1980,7 +2236,8 @@ export function remoteTools(
     include_wakeable: bool,
     include_cloud: bool,
     allow_wake: bool,
-    wake_wait_sec: numeric(0, 600, 60),
+    wake_wait_sec: { type: 'integer', minimum: 0, maximum: 600, default: 90, description: '允许自动唤醒时的等待秒数（省略时优先使用节点 wake_timeout_seconds，WoL 默认 90s）。' },
+    force: { type: 'boolean', description: '仅在确需同时唤醒多台 WoL 主机时传 true；默认 false 会在前一台 WoL 主机冷启动窗口或刚上线时阻止并行唤醒备用机。' },
     acquire_lease: bool,
     lease_ttl_sec: numeric(60, 86400),
   };
@@ -2012,15 +2269,19 @@ export function remoteTools(
         include_wakeable: bool,
         include_cloud: bool,
       }, []),
-    tool('remote_host_power', '查询、唤醒或停止登记主机。stop 会停止 GCP 虚拟机或令 Fleet 主机休眠，先获得用户确认。',
-      false, false, { action: { type: 'string', enum: ['status', 'wake', 'stop'] }, wait_sec: numeric(0, 600, 60) }, ['host', 'action']),
-    tool('remote_exec', '在已批准目标节点运行短命令（远端经 SSH，本机节点直接在宿主机执行）。提供 argv（推荐）或 command（二选一），支持 host="auto" 一键选机与可选 Fleet 租约。',
+    tool('remote_host_power', '查询、唤醒或停止登记主机。stop 会停止 GCP 虚拟机或令 Fleet 主机休眠，先获得用户确认。WoL 主机冷启动一般需 40–90 秒（省略 wait_sec 时默认按节点 wake_timeout_seconds 即 90s 等待）；禁止同轮并发唤醒多台主机，也禁止在原主机冷启动超时后未等 status 复查就直接唤醒备用机（除非显式传 force=true）。',
+      false, false, {
+        action: { type: 'string', enum: ['status', 'wake', 'stop'] },
+        wait_sec: { type: 'integer', minimum: 0, maximum: 600, default: 90, description: '唤醒后等待 SSH 就绪的秒数（省略时优先使用节点 wake_timeout_seconds，WoL 默认 90s）。' },
+        force: { type: 'boolean', description: '仅在确需同时唤醒多台 WoL 主机时传 true；默认 false 会在前一台 WoL 主机冷启动窗口或刚上线时阻止并行唤醒备用机。' },
+      }, ['host', 'action']),
+    tool('remote_exec', '在已批准目标节点运行短命令（远端经 SSH，本机节点直接在宿主机执行）。提供 argv（推荐）或 command（二选一），支持 host="auto" 一键选机与可选 Fleet 租约；无论是 host="auto" 还是显式指定 host，均支持 allow_wake=true 自动唤醒。',
       false, true, { command: { type: 'string', description: commandDesc }, argv: argvProp, cwd: text,
         timeout_sec: numeric(1, 600, 30), max_output_bytes: numeric(1, MAX_OUTPUT, 32768), ...selectionProps }, ['host'],
       {}, true),
-    tool('remote_job_start', '启动可在断连后继续运行的远端后台任务。支持 host="auto" 一键选机（默认自动申请并在结束/终止后释放 Fleet 租约）。', false, true,
+    tool('remote_job_start', '启动可在断连后继续运行的远端后台任务。支持 host="auto" 一键选机（默认自动申请并在结束/终止后释放 Fleet 租约）；显式指定 host 亦支持 allow_wake=true 自动唤醒。', false, true,
       { command: { type: 'string', description: '要在后台启动的 shell 命令字符串。' }, cwd: text, ...selectionProps }, ['host', 'command'], {}, true),
-    tool('remote_repo_run', '在远端隔离 git worktree 中执行指定 Git 引用的代码切片任务（fetch + detached worktree + sync 执行并自动清理，或 mode="job" 转后台任务）；提供 argv（推荐）或 command（二选一），host="auto" 时默认自动申请并在完成后释放 Fleet 租约。',
+    tool('remote_repo_run', '在远端隔离 git worktree 中执行指定 Git 引用的代码切片任务（fetch + detached worktree + sync 执行并自动清理，或 mode="job" 转后台任务）；提供 argv（推荐）或 command（二选一），host="auto" 时默认自动申请并在完成后释放 Fleet 租约，显式 host 亦支持 allow_wake=true 自动唤醒。',
       false, true, {
         repo_name: text,
         git_ref: text,
@@ -2225,6 +2486,41 @@ export function hasLocalFullDiskAccess(userHome = home()): boolean {
   return false;
 }
 
+export function mergeFuelQuotaEntries(
+  freshEntries: Fields[],
+  prevEntries: unknown,
+  preservePrevWithinTTL: boolean,
+): Fields[] {
+  if (!preservePrevWithinTTL || !Array.isArray(prevEntries)) {
+    return freshEntries;
+  }
+  const prevHealthy = new Map<string, Fields>();
+  for (const item of prevEntries) {
+    const obj = object(item);
+    const prov = string(obj.provider);
+    if (prov && !obj.error) prevHealthy.set(prov, obj);
+  }
+  if (prevHealthy.size === 0) return freshEntries;
+
+  const seenProviders = new Set<string>();
+  const merged = freshEntries.map((obj) => {
+    const prov = string(obj.provider);
+    if (prov) seenProviders.add(prov);
+    if (prov && obj.error && prevHealthy.has(prov)) {
+      return prevHealthy.get(prov)!;
+    }
+    return obj;
+  });
+
+  // Preserve any still-fresh healthy entry (such as `gemini` when `--provider gemini` timed out or returned empty)
+  for (const [prov, obj] of prevHealthy.entries()) {
+    if (!seenProviders.has(prov)) {
+      merged.push(obj);
+    }
+  }
+  return merged;
+}
+
 /**
  * Fail-open background sync for `~/.local/state/opl-fleet/fuel-plugins/.codexbar-cli-cache.json`.
  * Queries explicit non-TCC providers (`codex`, `antigravity`, and `gemini` only when FDA is granted)
@@ -2257,10 +2553,11 @@ export async function refreshFuelQuotaCacheOnce(): Promise<boolean> {
   const freshEntries: Fields[] = [];
 
   for (const provider of providers) {
+    const timeoutMs = provider === 'gemini' ? 22_000 : 12_000;
     const res = await run(
       codexbarBin,
       ['usage', '--format', 'json', '--provider', provider],
-      12_000,
+      timeoutMs,
       2 * 1024 * 1024,
       undefined,
       { ...commandEnv(), HOME: userHome, AGY_CLI_DISABLE_AUTO_UPDATE: 'true' },
@@ -2290,28 +2587,10 @@ export async function refreshFuelQuotaCacheOnce(): Promise<boolean> {
   let mergedEntries = freshEntries;
   try {
     const st = fs.statSync(cachePath);
-    if (Date.now() - st.mtimeMs < 45 * 60 * 1000) {
+    const withinTTL = Date.now() - st.mtimeMs < 45 * 60 * 1000;
+    if (withinTTL) {
       const prev = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
-      if (Array.isArray(prev)) {
-        const prevHealthy = new Map<string, Fields>();
-        for (const item of prev) {
-          const obj = object(item);
-          const prov = string(obj.provider);
-          if (prov && !obj.error) prevHealthy.set(prov, obj);
-        }
-        const seenProviders = new Set<string>();
-        mergedEntries = mergedEntries.map((obj) => {
-          const prov = string(obj.provider);
-          if (prov) seenProviders.add(prov);
-          if (prov && obj.error && prevHealthy.has(prov)) {
-            return prevHealthy.get(prov)!;
-          }
-          return obj;
-        });
-        if (!fdaGranted && prevHealthy.has('gemini') && !seenProviders.has('gemini')) {
-          mergedEntries.push(prevHealthy.get('gemini')!);
-        }
-      }
+      mergedEntries = mergeFuelQuotaEntries(freshEntries, prev, true);
     }
   } catch {
     // ignore missing or unreadable prior cache
