@@ -20,6 +20,7 @@ import {
 } from './mcp-policy.ts';
 import {
   executeRemoteComputeTool,
+  hasLocalFullDiskAccess,
   probeFleetNodesForBridge,
   reapInflightRemoteJobsOnce,
   refreshFuelQuotaCacheOnce,
@@ -703,7 +704,10 @@ export async function startAgentDaemon({
     setImmediate(() => {
       if (closed) return;
       try {
-        runAutoProvisionOnce();
+        const startupTargets: ProvisionClientId[] = hasLocalFullDiskAccess()
+          ? ['gemini', 'claude', 'codex', 'cursor']
+          : ['claude', 'codex', 'cursor'];
+        runAutoProvisionOnce({ targets: startupTargets });
       } catch {
         // never crash daemon on optional client config provisioning
       }

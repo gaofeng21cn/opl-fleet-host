@@ -211,7 +211,7 @@ private struct HostExtraDiagnosticsView: View {
     let onToggleLogin: () -> Void
     let onOpenLogs: () -> Void
     let onCopyPaths: (String) -> Void
-    let onSetAutoApprove: @MainActor @Sendable (Bool) -> Void
+    let onSetAutoApprove: (Bool) -> Void
     let onOpenAccessibility: () -> Void
     let onProvisionMcp: (String) -> Void
 
@@ -234,7 +234,7 @@ private struct HostExtraDiagnosticsView: View {
         Divider()
         Toggle(
             "无人值守全自动放行（AX）",
-            isOn: Binding(get: { viewModel.autoApproveEnabled }, set: onSetAutoApprove)
+            isOn: Binding(get: { viewModel.autoApproveEnabled }, set: { onSetAutoApprove($0) })
         )
         Button(
             viewModel.accessibilityTrusted ? "辅助功能已授权 · 已放行 \(viewModel.approvedCount) 次" : "授予辅助功能权限… · 已放行 \(viewModel.approvedCount) 次",
@@ -862,20 +862,17 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
 
     nonisolated private static func hasFullDiskAccess() -> Bool {
         let home = NSHomeDirectory()
-        let fileProbes = [
-            "\(home)/Library/Application Support/com.apple.TCC/TCC.db",
+        let candidates = [
             "/Library/Application Support/com.apple.TCC/TCC.db",
-            "\(home)/Library/Safari/Bookmarks.plist",
-            "\(home)/Library/Messages/chat.db",
+            "\(home)/Library/Application Support/com.apple.TCC/TCC.db",
         ]
-        for path in fileProbes {
-            if let handle = FileHandle(forReadingAtPath: path) {
-                try? handle.close()
+        let fm = FileManager.default
+        for path in candidates where fm.fileExists(atPath: path) {
+            let fd = open(path, O_RDONLY)
+            if fd >= 0 {
+                close(fd)
                 return true
             }
-        }
-        if (try? FileManager.default.contentsOfDirectory(atPath: "\(home)/Library/Mail")) != nil {
-            return true
         }
         return false
     }
@@ -1718,7 +1715,7 @@ private struct PopoverContainerView: View {
     let onToggleLogin: () -> Void
     let onOpenLogs: () -> Void
     let onCopyPath: (String) -> Void
-    let onSetAutoApprove: @MainActor @Sendable (Bool) -> Void
+    let onSetAutoApprove: (Bool) -> Void
     let onOpenAccessibility: () -> Void
     let onProvisionMcp: (String) -> Void
     let onQuit: () -> Void

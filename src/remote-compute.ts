@@ -2203,9 +2203,32 @@ export async function reapInflightRemoteJobsOnce(stateRoot?: string): Promise<nu
 }
 
 /**
+ * Silent Full Disk Access check via `TCC.db` only (never touches Safari/Messages/Mail
+ * or third-party app containers, preventing `kTCCServiceSystemPolicyAppDataDetailed` alerts).
+ */
+export function hasLocalFullDiskAccess(userHome = home()): boolean {
+  if (process.platform !== 'darwin') return false;
+  const candidates = [
+    '/Library/Application Support/com.apple.TCC/TCC.db',
+    path.join(userHome, 'Library/Application Support/com.apple.TCC/TCC.db'),
+  ];
+  for (const candidate of candidates) {
+    try {
+      if (!fs.existsSync(candidate)) continue;
+      const fd = fs.openSync(candidate, fs.constants.O_RDONLY);
+      fs.closeSync(fd);
+      return true;
+    } catch {
+      // keep trying remaining candidates without throwing
+    }
+  }
+  return false;
+}
+
+/**
  * Fail-open background sync for `~/.local/state/opl-fleet/fuel-plugins/.codexbar-cli-cache.json`.
- * Runs under `com.opl.agent-daemon` (which holds Full Disk Access) so `OPL Fleet Agent` can read
- * `codex`, `antigravity`, and `gemini_app` subscription windows without triggering macOS cross-app TCC prompts.
+ * Queries explicit non-TCC providers (`codex`, `antigravity`, and `gemini` only when FDA is granted)
+ * instead of bare `codexbar usage`, preventing macOS cross-app AppData prompts.
  */
 export async function refreshFuelQuotaCacheOnce(): Promise<boolean> {
   const userHome = home();
@@ -2229,28 +2252,42 @@ export async function refreshFuelQuotaCacheOnce(): Promise<boolean> {
   }
   if (!codexbarBin) return false;
 
-  const res = await run(
-    codexbarBin,
-    ['usage', '--format', 'json'],
-    15_000,
-    2 * 1024 * 1024,
-    undefined,
-    { ...commandEnv(), HOME: userHome, AGY_CLI_DISABLE_AUTO_UPDATE: 'true' },
-    userHome,
-  ).catch(() => null);
-  if (!res || res.stdoutTruncated || !res.stdout.length) return false;
+  const fdaGranted = hasLocalFullDiskAccess(userHome);
+  const providers = fdaGranted ? ['codex', 'antigravity', 'gemini'] : ['codex', 'antigravity'];
+  const freshEntries: Fields[] = [];
 
-  let freshEntries: unknown;
-  try {
-    freshEntries = JSON.parse(res.stdout.toString('utf8'));
-  } catch {
-    return false;
+  for (const provider of providers) {
+    const res = await run(
+      codexbarBin,
+      ['usage', '--format', 'json', '--provider', provider],
+      12_000,
+      2 * 1024 * 1024,
+      undefined,
+      { ...commandEnv(), HOME: userHome, AGY_CLI_DISABLE_AUTO_UPDATE: 'true' },
+      userHome,
+    ).catch(() => null);
+    if (!res || res.stdoutTruncated || !res.stdout.length) continue;
+
+    try {
+      const parsed = JSON.parse(res.stdout.toString('utf8'));
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          const obj = object(item);
+          if (Object.keys(obj).length) freshEntries.push(obj);
+        }
+      } else {
+        const obj = object(parsed);
+        if (Object.keys(obj).length) freshEntries.push(obj);
+      }
+    } catch {
+      // ignore invalid provider JSON output
+    }
   }
-  if (!Array.isArray(freshEntries) || freshEntries.length === 0) return false;
+  if (freshEntries.length === 0) return false;
 
   const cacheDir = path.join(userHome, '.local/state/opl-fleet/fuel-plugins');
   const cachePath = path.join(cacheDir, '.codexbar-cli-cache.json');
-  let mergedEntries = freshEntries as Fields[];
+  let mergedEntries = freshEntries;
   try {
     const st = fs.statSync(cachePath);
     if (Date.now() - st.mtimeMs < 45 * 60 * 1000) {
@@ -2262,14 +2299,18 @@ export async function refreshFuelQuotaCacheOnce(): Promise<boolean> {
           const prov = string(obj.provider);
           if (prov && !obj.error) prevHealthy.set(prov, obj);
         }
-        mergedEntries = mergedEntries.map((item) => {
-          const obj = object(item);
+        const seenProviders = new Set<string>();
+        mergedEntries = mergedEntries.map((obj) => {
           const prov = string(obj.provider);
+          if (prov) seenProviders.add(prov);
           if (prov && obj.error && prevHealthy.has(prov)) {
             return prevHealthy.get(prov)!;
           }
           return obj;
         });
+        if (!fdaGranted && prevHealthy.has('gemini') && !seenProviders.has('gemini')) {
+          mergedEntries.push(prevHealthy.get('gemini')!);
+        }
       }
     }
   } catch {
