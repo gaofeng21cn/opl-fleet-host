@@ -8,7 +8,13 @@ import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
-import { executeRemoteComputeTool, remoteTools, remoteToolTimeout } from '../src/remote-compute.ts';
+import {
+  executeRemoteComputeTool,
+  mergeFuelQuotaEntries,
+  remoteTools,
+  remoteToolTimeout,
+  resetWakeGuardForTests,
+} from '../src/remote-compute.ts';
 
 const repo = path.resolve(import.meta.dirname, '..');
 const fleetId = 'workstation';
@@ -122,6 +128,7 @@ function fixture(t: TestContext) {
   const previous = envNames.map((key) => [key, process.env[key]] as const);
   for (const key of envNames) process.env[key] = env[key];
   t.after(() => {
+    resetWakeGuardForTests();
     for (const [key, value] of previous) {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
@@ -949,4 +956,238 @@ test('update_lease applies only when the previous generation and nonce still mat
   });
   assert.equal(applied.code, 0, applied.stderr);
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(directory, 'meta.json'), 'utf8')).lease, next);
+});
+
+test('supports explicit allow_wake=true and blocks concurrent or cascade WoL wakes during boot window', async (t) => {
+  resetWakeGuardForTests();
+  t.after(resetWakeGuardForTests);
+  const { root, remote, bin, log } = fixture(t);
+  const secondId = 'nuc-3090';
+  const secondIp = '192.0.2.35';
+  const pointer = process.env.OPL_FLOW_INSTANCE_POINTER!;
+  const instanceRoot = JSON.parse(fs.readFileSync(pointer, 'utf8')).path as string;
+  const nodesPath = path.join(instanceRoot, 'fleet', 'nodes.json');
+  const nodesJson = JSON.parse(fs.readFileSync(nodesPath, 'utf8'));
+  nodesJson.nodes[secondId] = {
+    approved: true,
+    display_name: 'RTX 3090 NUC',
+    availability_policy: 'on_demand',
+    labels: ['linux', 'gpu'],
+    scheduling: { site: 'home', network_tier: 'lan', preferred_for: ['gpu'], priority: 550 },
+  };
+  fs.writeFileSync(nodesPath, JSON.stringify(nodesJson), { mode: 0o600 });
+
+  const routesPath = process.env.OPL_FLEET_ROUTES_PATH!;
+  const routesJson = JSON.parse(fs.readFileSync(routesPath, 'utf8'));
+  routesJson.routes[fleetId].power_control.wake_timeout_seconds = 90;
+  routesJson.routes[secondId] = {
+    ssh: 'nuc-default',
+    lan_host: secondIp,
+    lan_ssh: 'nuc-lan',
+    tailscale_host: 'nuc-tail',
+    power_control: {
+      kind: 'wol',
+      lan_probe_port: 2222,
+      mac: '02:00:00:00:00:ac',
+      broadcast: '192.0.2.255',
+      wake_timeout_seconds: 90,
+      sleep_command: 'fixture',
+    },
+  };
+  fs.writeFileSync(routesPath, JSON.stringify(routesJson), { mode: 0o600 });
+
+  let wsOnline = false;
+  let nucOnline = false;
+  t.mock.method(net, 'createConnection', (options: net.NetConnectOpts) => {
+    const targetHost = typeof options === 'object' && 'host' in options ? options.host : '';
+    const socket = Object.assign(new EventEmitter(), { destroy() {} });
+    const online = targetHost === address ? wsOnline : targetHost === secondIp ? nucOnline : false;
+    queueMicrotask(() => (online ? socket.emit('connect') : socket.emit('error', new Error('offline'))));
+    return socket;
+  });
+
+  fs.writeFileSync(path.join(bin, 'ssh'), [
+    '#!/bin/sh',
+    'set -eu',
+    'alias="$8"',
+    'cmd="$9"',
+    'if [ "$cmd" = "true" ]; then',
+    '  case "$alias" in',
+    '    lan-route|default-route) grep -q "^allow-ws-ssh$" "$OPL_TEST_REMOTE_LOG" || exit 255 ;;',
+    '    nuc-lan|nuc-default) grep -q "^allow-nuc-ssh$" "$OPL_TEST_REMOTE_LOG" || exit 255 ;;',
+    '    *) exit 255 ;;',
+    '  esac',
+    'fi',
+    'printf "ssh %s\\n" "$alias" >> "$OPL_TEST_REMOTE_LOG"',
+    'cd "$OPL_TEST_REMOTE_HOME"',
+    'exec /usr/bin/env HOME="$OPL_TEST_REMOTE_HOME" /bin/sh -c "$cmd"',
+  ].join('\n'), { mode: 0o700 });
+
+  fs.writeFileSync(path.join(bin, 'opl-fleet'), [
+    '#!/usr/bin/env python3',
+    'import json, os, sys, time',
+    'args = sys.argv[1:]',
+    'if "power" in args:',
+    '    idx = args.index("power")',
+    '    action, node = args[idx + 1], args[idx + 2]',
+    '    if action == "wake":',
+    '        if os.environ.get("OPL_TEST_SLOW_WAKE") == "1":',
+    '            time.sleep(0.25)',
+    '        with open(os.environ["OPL_TEST_REMOTE_LOG"], "a", encoding="utf-8") as out:',
+    '            out.write(f"fleet wake {node}\\n")',
+    '            if os.environ.get("OPL_TEST_WAKE_ONLINE") == "1" and node == "workstation":',
+    '                out.write("allow-ws-ssh\\n")',
+    '        print(json.dumps({"ok": True, "node_id": node}))',
+    '        sys.exit(0)',
+    'if "select" in args:',
+    '    print(json.dumps({"nodes": [',
+    '        {"node_id": "workstation", "selection_status": "wakeable", "score": 850, "network_tier": "lan", "site": "home"},',
+    '        {"node_id": "nuc-3090", "selection_status": "wakeable", "score": 550, "network_tier": "lan", "site": "home"},',
+    '    ]}))',
+    '    sys.exit(0)',
+    'if "run-record" in args:',
+    '    print("{}")',
+    '    sys.exit(0)',
+    'sys.exit(98)',
+  ].join('\n'), { mode: 0o700 });
+
+  // 1) remoteToolTimeout accounts for allow_wake on explicit host and 90s WoL default
+  assert.equal(remoteToolTimeout('remote_exec', { host: fleetId, allow_wake: true }), 155_000);
+  assert.equal(remoteToolTimeout('remote_host_power', { host: fleetId, action: 'wake' }), 125_000);
+
+  // 2) Short wake timeout on host A puts host A into 90s cold-boot window and blocks backup host B
+  const timedOutWake = await remoteCall<Record<string, unknown>>('remote_host_power', {
+    host: fleetId,
+    action: 'wake',
+    wait_sec: 1,
+  });
+  assert.equal(timedOutWake.triggered, true);
+  assert.equal(timedOutWake.timed_out, true);
+  assert.equal(timedOutWake.still_booting_possible, true);
+
+  const blockedBackup = await remoteCall<Record<string, unknown>>('remote_host_power', {
+    host: secondId,
+    action: 'wake',
+    wait_sec: 0,
+  });
+  assert.equal(blockedBackup.triggered, false);
+  assert.equal(blockedBackup.skipped_reason, 'other_host_wake_boot_window');
+  assert.equal(blockedBackup.active_wake_host, fleetId);
+
+  // 3) host="auto" must NOT cascade to nuc-3090 while workstation is still in cold-boot window
+  await assert.rejects(
+    remoteCall('remote_exec', {
+      host: 'auto',
+      prefer: ['gpu'],
+      include_cloud: false,
+      allow_wake: true,
+      wake_wait_sec: 1,
+      argv: ['true'],
+    }),
+    /冷启动窗口|status/,
+  );
+  assert.doesNotMatch(fs.readFileSync(log, 'utf8'), /fleet wake nuc-3090/);
+
+  // 4) Once host A comes online, backup host B is still blocked as other_host_just_woke_online unless force=true
+  wsOnline = true;
+  fs.appendFileSync(log, 'allow-ws-ssh\n');
+  const statusA = await remoteCall<{ online: boolean }>('remote_host_power', { host: fleetId, action: 'status' });
+  assert.equal(statusA.online, true);
+
+  const blockedAfterOnline = await remoteCall<Record<string, unknown>>('remote_host_power', {
+    host: secondId,
+    action: 'wake',
+    wait_sec: 0,
+  });
+  assert.equal(blockedAfterOnline.triggered, false);
+  assert.equal(blockedAfterOnline.skipped_reason, 'other_host_just_woke_online');
+  assert.doesNotMatch(fs.readFileSync(log, 'utf8'), /fleet wake nuc-3090/);
+
+  // 5) force=true overrides the guard when explicitly requested
+  const forcedBackup = await remoteCall<Record<string, unknown>>('remote_host_power', {
+    host: secondId,
+    action: 'wake',
+    wait_sec: 0,
+    force: true,
+  });
+  assert.equal(forcedBackup.triggered, true);
+  assert.match(fs.readFileSync(log, 'utf8'), /fleet wake nuc-3090/);
+
+  // 6) Explicit host remote_exec with allow_wake=true wakes offline node and runs command
+  resetWakeGuardForTests();
+  wsOnline = false;
+  nucOnline = false;
+  fs.writeFileSync(log, '');
+  process.env.OPL_TEST_WAKE_ONLINE = '1';
+  t.after(() => { delete process.env.OPL_TEST_WAKE_ONLINE; });
+  const explicitWake = await remoteCall<{ host_id: string; stdout: string; selection?: { selected_by: string; woken: boolean } }>('remote_exec', {
+    host: fleetId,
+    allow_wake: true,
+    wake_wait_sec: 5,
+    argv: ['printf', '%s', 'explicit-woke'],
+  });
+  delete process.env.OPL_TEST_WAKE_ONLINE;
+  assert.equal(explicitWake.host_id, fleetId);
+  assert.equal(explicitWake.stdout, 'explicit-woke');
+  assert.equal(explicitWake.selection?.selected_by, 'explicit_host');
+  assert.equal(explicitWake.selection?.woken, true);
+  assert.match(fs.readFileSync(log, 'utf8'), /^fleet wake workstation$/m);
+
+  // 7) Same-turn parallel Promise.all wakes only trigger primary host and skip secondary with other_host_wake_in_progress
+  resetWakeGuardForTests();
+  fs.writeFileSync(log, '');
+  process.env.OPL_TEST_SLOW_WAKE = '1';
+  t.after(() => { delete process.env.OPL_TEST_SLOW_WAKE; });
+  const [p1, p2] = await Promise.all([
+    remoteCall<Record<string, unknown>>('remote_host_power', { host: fleetId, action: 'wake', wait_sec: 0 }),
+    remoteCall<Record<string, unknown>>('remote_host_power', { host: secondId, action: 'wake', wait_sec: 0 }),
+  ]);
+  assert.equal(p1.triggered, true);
+  assert.equal(p2.triggered, false);
+  assert.equal(p2.skipped_reason, 'other_host_wake_in_progress');
+  const wakeLines = fs.readFileSync(log, 'utf8').split('\n').filter((line) => line.startsWith('fleet wake '));
+  assert.deepEqual(wakeLines, [`fleet wake ${fleetId}`]);
+  assert.ok(fs.existsSync(root));
+  assert.ok(fs.existsSync(remote));
+});
+
+test('mergeFuelQuotaEntries preserves healthy cached gemini when refresh omits or errors it within TTL', () => {
+  const prevHealthy = [
+    { provider: 'codex', source: 'oauth', primary: { usedPercent: 0 } },
+    { provider: 'gemini', source: 'Gemini app', primary: { usedPercent: 45 } },
+  ];
+
+  // Case 1: --provider gemini timed out / returned empty stdout so only codex & antigravity exist in freshEntries
+  const omitted = mergeFuelQuotaEntries(
+    [
+      { provider: 'codex', source: 'oauth', primary: { usedPercent: 1 } },
+      { provider: 'antigravity', source: 'cli', primary: { usedPercent: 12 } },
+    ],
+    prevHealthy,
+    true,
+  );
+  assert.deepEqual(omitted.map((e) => e.provider), ['codex', 'antigravity', 'gemini']);
+  assert.deepEqual(omitted.find((e) => e.provider === 'gemini')?.primary, { usedPercent: 45 });
+
+  // Case 2: --provider gemini returned an error object
+  const errored = mergeFuelQuotaEntries(
+    [
+      { provider: 'codex', source: 'oauth', primary: { usedPercent: 1 } },
+      { provider: 'gemini', error: 'timeout' },
+    ],
+    prevHealthy,
+    true,
+  );
+  assert.deepEqual(errored.find((e) => e.provider === 'gemini')?.primary, { usedPercent: 45 });
+
+  // Case 3: fresh healthy gemini replaces previous entry cleanly
+  const refreshed = mergeFuelQuotaEntries(
+    [
+      { provider: 'codex', source: 'oauth', primary: { usedPercent: 1 } },
+      { provider: 'gemini', source: 'Gemini app', primary: { usedPercent: 60 } },
+    ],
+    prevHealthy,
+    true,
+  );
+  assert.deepEqual(refreshed.find((e) => e.provider === 'gemini')?.primary, { usedPercent: 60 });
 });
