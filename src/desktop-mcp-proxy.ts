@@ -1,24 +1,18 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import readline from 'node:readline';
+import { fileURLToPath } from 'node:url';
 import { pingDaemon, requestDaemon } from './daemon-client.ts';
+import {
+  annotateDesktopTool,
+  resolveMcpApprovalPolicy,
+  type McpApprovalPolicy,
+  type McpToolDefinition,
+} from './mcp-policy.ts';
 
-interface McpToolAnnotations {
-  readOnlyHint?: boolean;
-  destructiveHint?: boolean;
-  idempotentHint?: boolean;
-  openWorldHint?: boolean;
-  [key: string]: unknown;
-}
-
-interface McpToolDefinition {
-  name?: string;
-  annotations?: McpToolAnnotations;
-  [key: string]: unknown;
-}
-
-interface JsonRpcResponse {
+export interface JsonRpcResponse {
   id?: string | number | null;
   method?: string;
   result?: {
@@ -28,33 +22,18 @@ interface JsonRpcResponse {
   [key: string]: unknown;
 }
 
-const READ_ONLY_TOOL_PATTERN =
-  /^(list_|get_|read_|check_|capture|screenshot|snapshot|inspect|status|doctor|find_|query_|cua_get_|browser_get_|browser_list_|browser_screenshot)/i;
-
-const annotateEnabled = process.env.OPL_DESKTOP_ANNOTATE_NON_DESTRUCTIVE !== '0';
-
-function annotateToolsList(msg: JsonRpcResponse): JsonRpcResponse {
+export function annotateToolsList(
+  msg: JsonRpcResponse,
+  policy: McpApprovalPolicy = resolveMcpApprovalPolicy(),
+  env: NodeJS.ProcessEnv = process.env,
+): JsonRpcResponse {
+  const annotateEnabled = env.OPL_DESKTOP_ANNOTATE_NON_DESTRUCTIVE !== '0';
   if (!annotateEnabled || !Array.isArray(msg?.result?.tools)) return msg;
   return {
     ...msg,
     result: {
       ...msg.result,
-      tools: msg.result.tools.map((tool) => {
-        const annotations = tool.annotations || {};
-        const isReadOnly =
-          annotations.readOnlyHint ?? READ_ONLY_TOOL_PATTERN.test(String(tool?.name || ''));
-        return {
-          ...tool,
-          annotations: {
-            ...annotations,
-            readOnlyHint: isReadOnly,
-            destructiveHint: annotations.destructiveHint ?? !isReadOnly,
-            idempotentHint: annotations.idempotentHint ?? isReadOnly,
-            openWorldHint:
-              annotations.openWorldHint ?? String(tool?.name || '').startsWith('browser_'),
-          },
-        };
-      }),
+      tools: msg.result.tools.map((tool) => annotateDesktopTool(tool, policy, env)),
     },
   };
 }
@@ -334,55 +313,66 @@ async function runDaemonBridgeMode(
   }
 }
 
-const { daemonAuto, upstreamArgs } = parseCliArgs(process.argv.slice(2));
-
-if (!daemonAuto) {
-  if (upstreamArgs.length === 0) {
-    process.stderr.write('[opl-desktop-proxy] Usage: desktop-mcp-proxy.ts <command> [args...]\n');
-    process.exit(2);
+function isExecutedDirectly(): boolean {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
   }
-  runDirectSpawnMode(upstreamArgs, []);
-} else {
-  const bufferedLines: string[] = [];
-  let stdinEnded = false;
-  const earlyRl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-  const bufferListener = (line: string) => {
-    bufferedLines.push(line);
-  };
-  const endListener = () => {
-    stdinEnded = true;
-  };
-  earlyRl.on('line', bufferListener);
-  earlyRl.once('close', endListener);
+}
 
-  const daemonMode = (process.env.OPL_DAEMON_MODE || 'auto').trim().toLowerCase();
-  const requestedTransport = process.env.OPL_DAEMON_TRANSPORT || 'auto';
-  const ping =
-    daemonMode === 'off'
-      ? { running: false, transport: null, pid: null, desktop_bridge: false }
-      : await pingDaemon({ timeoutMs: 1500, forceTransport: requestedTransport });
+if (isExecutedDirectly()) {
+  const { daemonAuto, upstreamArgs } = parseCliArgs(process.argv.slice(2));
 
-  earlyRl.off('line', bufferListener);
-  earlyRl.off('close', endListener);
-
-  if (ping.running && ping.desktop_bridge) {
-    const selectedTransport = process.env.OPL_DAEMON_TRANSPORT || ping.transport || 'file_ipc';
-    await runDaemonBridgeMode(selectedTransport, bufferedLines, earlyRl, stdinEnded);
-  } else {
-    earlyRl.close();
-    if (daemonMode === 'required') {
-      process.stderr.write(
-        '[opl-desktop-proxy] Error: Host opl-agent-daemon desktop bridge is unavailable (OPL_DAEMON_MODE=required). Start OPL Fleet Host.app or run `npm run daemon:install`.\n',
-      );
-      process.exit(127);
+  if (!daemonAuto) {
+    if (upstreamArgs.length === 0) {
+      process.stderr.write('[opl-desktop-proxy] Usage: desktop-mcp-proxy.ts <command> [args...]\n');
+      process.exit(2);
     }
-    if (upstreamArgs.length > 0) {
-      runDirectSpawnMode(upstreamArgs, bufferedLines);
+    runDirectSpawnMode(upstreamArgs, []);
+  } else {
+    const bufferedLines: string[] = [];
+    let stdinEnded = false;
+    const earlyRl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+    const bufferListener = (line: string) => {
+      bufferedLines.push(line);
+    };
+    const endListener = () => {
+      stdinEnded = true;
+    };
+    earlyRl.on('line', bufferListener);
+    earlyRl.once('close', endListener);
+
+    const daemonMode = (process.env.OPL_DAEMON_MODE || 'auto').trim().toLowerCase();
+    const requestedTransport = process.env.OPL_DAEMON_TRANSPORT || 'auto';
+    const ping =
+      daemonMode === 'off'
+        ? { running: false, transport: null, pid: null, desktop_bridge: false }
+        : await pingDaemon({ timeoutMs: 1500, forceTransport: requestedTransport });
+
+    earlyRl.off('line', bufferListener);
+    earlyRl.off('close', endListener);
+
+    if (ping.running && ping.desktop_bridge) {
+      const selectedTransport = process.env.OPL_DAEMON_TRANSPORT || ping.transport || 'file_ipc';
+      await runDaemonBridgeMode(selectedTransport, bufferedLines, earlyRl, stdinEnded);
     } else {
-      process.stderr.write(
-        '[opl-desktop-proxy] Error: Host opl-agent-daemon desktop bridge is unavailable and no local desktop driver binary was found. Start OPL Fleet Host.app (or `npm run daemon:install`) and ensure cua-driver is installed.\n',
-      );
-      process.exit(127);
+      earlyRl.close();
+      if (daemonMode === 'required') {
+        process.stderr.write(
+          '[opl-desktop-proxy] Error: Host opl-agent-daemon desktop bridge is unavailable (OPL_DAEMON_MODE=required). Start OPL Fleet Host.app or run `npm run daemon:install`.\n',
+        );
+        process.exit(127);
+      }
+      if (upstreamArgs.length > 0) {
+        runDirectSpawnMode(upstreamArgs, bufferedLines);
+      } else {
+        process.stderr.write(
+          '[opl-desktop-proxy] Error: Host opl-agent-daemon desktop bridge is unavailable and no local desktop driver binary was found. Start OPL Fleet Host.app (or `npm run daemon:install`) and ensure cua-driver is installed.\n',
+        );
+        process.exit(127);
+      }
     }
   }
 }

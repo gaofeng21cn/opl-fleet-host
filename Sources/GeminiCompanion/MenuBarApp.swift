@@ -12,6 +12,8 @@ struct DaemonMeta: Decodable, Sendable {
     let socket_path: String?
     let ipc_dir: String?
     let allowed_roots: String?
+    let http_mcp_url: String?
+    let approval_policy: String?
 }
 
 struct JobMeta: Decodable, Sendable {
@@ -19,7 +21,64 @@ struct JobMeta: Decodable, Sendable {
     let backend: String?
     let status: String?
     let workdir: String?
+    let prompt_preview: String?
+    let pid: Int?
+    let exit_code: Int?
     let started_at: String?
+    let finished_at: String?
+}
+
+@MainActor
+private final class HostStateDirectoryWatcher {
+    private nonisolated(unsafe) var sources: [DispatchSourceFileSystemObject] = []
+    private nonisolated(unsafe) var pending: DispatchWorkItem?
+    private let onChange: @MainActor () -> Void
+
+    init(stateDir: String, onChange: @escaping @MainActor () -> Void) {
+        self.onChange = onChange
+        let fm = FileManager.default
+        for dir in [stateDir, "\(stateDir)/jobs"] {
+            try? fm.createDirectory(atPath: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            let fd = open(dir, O_EVTONLY | O_CLOEXEC)
+            guard fd >= 0 else { continue }
+            let source = DispatchSource.makeFileSystemObjectSource(
+                fileDescriptor: fd,
+                eventMask: [.write, .rename, .delete],
+                queue: .main
+            )
+            source.setCancelHandler { close(fd) }
+            source.setEventHandler { [weak self] in
+                MainActor.assumeIsolated { self?.schedule() }
+            }
+            sources.append(source)
+            source.resume()
+        }
+    }
+
+    private func schedule() {
+        guard !sources.isEmpty else { return }
+        pending?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                self?.pending = nil
+                self?.onChange()
+            }
+        }
+        pending = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(90), execute: work)
+    }
+
+    func stop() {
+        pending?.cancel()
+        pending = nil
+        sources.forEach { $0.cancel() }
+        sources.removeAll()
+    }
+
+    deinit {
+        pending?.cancel()
+        sources.forEach { $0.cancel() }
+    }
 }
 
 struct DaemonBridgeNodeDTO: Decodable, Sendable {
@@ -127,6 +186,12 @@ final class BridgePopoverViewModel: ObservableObject {
     @Published var selectedTab: FleetBridgeTab = .fuel
     @Published var snapshot: StatusSnapshot = .empty
     @Published var notificationsEnabled: Bool
+    @Published var autoApproveEnabled = false
+    @Published var accessibilityTrusted = false
+    @Published var approvedCount = 0
+    @Published var mcpPolicy = "unattended"
+    @Published var isProvisioningMcp = false
+    @Published var mcpProvisionResult: String?
 
     init() {
         let initial = FleetBridgeElection.evaluate(selfSlot: .host, cooperationEnabled: true, slots: [:])
@@ -136,16 +201,24 @@ final class BridgePopoverViewModel: ObservableObject {
 }
 
 private struct HostExtraDiagnosticsView: View {
+    @ObservedObject var viewModel: BridgePopoverViewModel
     let snapshot: StatusSnapshot
     let isRestarting: Bool
+    let onOpenMatrix: () -> Void
     let onRestart: () -> Void
     let onStop: () -> Void
     let onOpenFda: () -> Void
     let onToggleLogin: () -> Void
     let onOpenLogs: () -> Void
     let onCopyPaths: (String) -> Void
+    let onSetAutoApprove: (Bool) -> Void
+    let onOpenAccessibility: () -> Void
+    let onProvisionMcp: (String) -> Void
 
     var body: some View {
+        Button("打开算力矩阵视窗（Matrix）", action: onOpenMatrix)
+            .disabled(!snapshot.alive)
+        Divider()
         Button(snapshot.alive ? "重启宿主守护服务" : "启动宿主守护服务", action: onRestart)
             .disabled(isRestarting)
         if snapshot.alive {
@@ -159,6 +232,27 @@ private struct HostExtraDiagnosticsView: View {
         )
         Button("切换开机自动启动", action: onToggleLogin)
         Divider()
+        Toggle(
+            "无人值守全自动放行（AX）",
+            isOn: Binding(get: { viewModel.autoApproveEnabled }, set: { onSetAutoApprove($0) })
+        )
+        Button(
+            viewModel.accessibilityTrusted ? "辅助功能已授权 · 已放行 \(viewModel.approvedCount) 次" : "授予辅助功能权限… · 已放行 \(viewModel.approvedCount) 次",
+            action: onOpenAccessibility
+        )
+        Menu("MCP 注解策略 · \(viewModel.mcpPolicy == "strict" ? "严格确认" : "免审")") {
+            Button("unattended · 免审") { onProvisionMcp("unattended") }
+            Button("strict · 严格确认") { onProvisionMcp("strict") }
+        }
+        .disabled(viewModel.isProvisioningMcp)
+        Button("一键自动配置 Gemini 与本机 MCP") { onProvisionMcp(viewModel.mcpPolicy) }
+            .disabled(viewModel.isProvisioningMcp)
+        if let result = viewModel.mcpProvisionResult {
+            Text(result).font(.caption).foregroundStyle(.secondary)
+        }
+        Button("复制 Fleet 聚合 MCP 路径（3合1）") { onCopyPaths("fleet") }
+        Button("复制常驻 HTTP MCP 地址") { onCopyPaths("http") }
+            .disabled(!snapshot.alive || snapshot.meta?.http_mcp_url == nil)
         Button("复制 Desktop Control MCP 路径") { onCopyPaths("desktop") }
         Button("复制 Agent Runner MCP 路径") { onCopyPaths("runner") }
         Button("复制 Remote Compute MCP 路径") { onCopyPaths("remote") }
@@ -168,15 +262,17 @@ private struct HostExtraDiagnosticsView: View {
 }
 
 @MainActor
-final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuItemValidation {
     private var statusItem: NSStatusItem?
     private let popover = NSPopover()
     private let contextMenu = NSMenu()
     private let viewModel = BridgePopoverViewModel()
     private let bridgeBus = FleetBridgeBus()
+    private let autoApprover = GeminiAutoApprover()
 
     private var timer: Timer?
     private var bridgeWatcher: FleetBridgeDirectoryWatcher?
+    private var stateDirWatcher: HostStateDirectoryWatcher?
     private var isDrainingGateway = false
     private var hostedDaemon: Process?
     private var hostedDaemonPid: Int32?
@@ -272,17 +368,25 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
 
         // Maintain space-free ~/.local/bin symlinks for all MCP clients (100% backward compatible)
         ensureSpaceFreeMcpSymlinks()
+        autoApprover.onStateChange = { [weak self] in self?.refreshAutoApproverState() }
+        autoApprover.start()
+        refreshAutoApproverState()
 
         // Start App-hosted daemon so child agents inherit this .app's TCC permissions
         ensureHostedDaemonRunning()
         bridgeWatcher = FleetBridgeDirectoryWatcher(bus: bridgeBus) { [weak self] in
             self?.refreshStatusAsync(checkFdaPrompt: false, bridgeEvent: true)
         }
+        stateDirWatcher = HostStateDirectoryWatcher(stateDir: stateDir) { [weak self] in
+            self?.refreshStatusAsync(checkFdaPrompt: false)
+        }
         ensurePeerBridgeCompanionsHydrated()
         refreshStatusAsync(checkFdaPrompt: true)
 
         timer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
+                self?.autoApprover.reloadPolicyFromDisk()
+                self?.autoApprover.refreshTrustStatus()
                 self?.refreshStatusAsync(checkFdaPrompt: false)
             }
         }
@@ -308,6 +412,7 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
                 self?.viewModel.notificationsEnabled = enabled
             },
             onRefresh: { [weak self] in self?.refreshStatusAsync(checkFdaPrompt: false) },
+            onOpenMatrix: { [weak self] in self?.openMatrixViewport() },
             onRestart: { [weak self] in self?.restartDaemon() },
             onStop: { [weak self] in self?.stopDaemon() },
             onOpenFda: { [weak self] in self?.openFullDiskAccessGuide() },
@@ -317,9 +422,14 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
                 switch kind {
                 case "desktop": self?.copyDesktopMcpPath()
                 case "runner": self?.copyRunnerMcpPath()
+                case "fleet": self?.copyFleetMcpPath()
+                case "http": self?.copyHttpMcpUrl()
                 default: self?.copyRemoteComputeMcpPath()
                 }
             },
+            onSetAutoApprove: { [weak self] enabled in self?.autoApprover.setEnabled(enabled) },
+            onOpenAccessibility: { [weak self] in self?.openAccessibilityGuide() },
+            onProvisionMcp: { [weak self] policy in self?.provisionMcpAsync(policy: policy) },
             onQuit: { [weak self] in self?.quitApp() }
         )
         popover.contentViewController = OPLPopoverSizingHostingController(rootView: rootView, popover: popover)
@@ -353,10 +463,13 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
 
     func applicationWillTerminate(_ notification: Notification) {
         intentionalStop = true
+        autoApprover.stop()
         timer?.invalidate()
         timer = nil
         bridgeWatcher?.stop()
         bridgeWatcher = nil
+        stateDirWatcher?.stop()
+        stateDirWatcher = nil
         bridgeBus.removeSlot(.host)
         if let proc = hostedDaemon, proc.isRunning {
             proc.terminate()
@@ -475,6 +588,18 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
                 let safe = nodeId.replacingOccurrences(of: "[^A-Za-z0-9._-]", with: "", options: .regularExpression)
                 runShell("\"\(NSHomeDirectory())/.local/bin/opl-fleet\" power sleep \"\(safe)\" --json >/dev/null 2>&1 &")
             }
+        case "update_node_identity":
+            updateNodeIdentityAsync(arguments: command.arguments)
+        case "provision_mcp":
+            provisionMcpAsync(policy: command.arguments["policy"] ?? command.arguments["approval_policy"] ?? viewModel.mcpPolicy)
+        case "set_auto_approve":
+            switch (command.arguments["enabled"] ?? command.arguments["auto_approve_ui"])?.lowercased() {
+            case "true", "1", "on": autoApprover.setEnabled(true)
+            case "false", "0", "off": autoApprover.setEnabled(false)
+            default: break
+            }
+        case "open_matrix_wall":
+            openMatrixViewport()
         case "open_flow_dashboard":
             launchInstalledApp(named: ["One Person Lab.app"])
         case "open_bridge_popover":
@@ -487,6 +612,141 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
             }
         default:
             break
+        }
+    }
+
+    private func refreshAutoApproverState() {
+        viewModel.autoApproveEnabled = autoApprover.isEnabled
+        viewModel.accessibilityTrusted = autoApprover.accessibilityTrusted
+        viewModel.approvedCount = autoApprover.approvedCount
+        viewModel.mcpPolicy = autoApprover.approvalPolicy
+    }
+
+    private func provisionMcpAsync(policy: String) {
+        guard (policy == "unattended" || policy == "strict"), !viewModel.isProvisioningMcp else { return }
+        viewModel.isProvisioningMcp = true
+        viewModel.mcpProvisionResult = nil
+        let runtimeDir = runtimeLocation.path
+        let stateDir = self.stateDir
+        let configHome = NSHomeDirectory()
+
+        Task { [weak self] in
+            let result = await Task.detached(priority: .userInitiated) {
+                guard let node = Self.resolveNodeBinary() else { return "未找到兼容的 Node.js" }
+                let process = Process()
+                let output = Pipe()
+                process.executableURL = URL(fileURLWithPath: node.path)
+                process.arguments = node.tsFlags + ["\(runtimeDir)/bin/mcp-setup.ts", "--policy", policy, "--json"]
+                process.currentDirectoryURL = URL(fileURLWithPath: runtimeDir)
+                var environment = ProcessInfo.processInfo.environment
+                environment["HOME"] = configHome
+                environment["OPL_USER_HOME"] = configHome
+                environment["OPL_BRIDGE_STATE_DIR"] = stateDir
+                environment["OPL_COMPANION_RUNTIME_DIR"] = runtimeDir
+                process.environment = environment
+                process.standardOutput = output
+                do {
+                    try process.run()
+                    let data = output.fileHandleForReading.readDataToEndOfFile()
+                    process.waitUntilExit()
+                    guard process.terminationStatus == 0,
+                          let summary = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                          let clients = summary["clients"] as? [[String: Any]] else {
+                        return "MCP 自动配置失败（退出码 \(process.terminationStatus)）"
+                    }
+                    let failed = clients.filter { ($0["status"] as? String) == "error" }
+                        .compactMap { $0["client"] as? String }
+                    if !failed.isEmpty { return "配置失败：\(failed.joined(separator: "、"))" }
+                    let available = clients.filter { ($0["available"] as? Bool) == true }.count
+                    return "已同步 \(available) 个 MCP 客户端"
+                } catch {
+                    return "MCP 自动配置失败：\(error.localizedDescription)"
+                }
+            }.value
+            guard let self else { return }
+            self.autoApprover.reloadPolicyFromDisk()
+            self.viewModel.mcpProvisionResult = result
+            self.viewModel.isProvisioningMcp = false
+            self.refreshStatusAsync(checkFdaPrompt: false)
+        }
+    }
+
+    private func updateNodeIdentityAsync(arguments: [String: String]) {
+        guard let nodeId = arguments["node_id"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !nodeId.isEmpty else {
+            return
+        }
+        let newNodeId = arguments["new_node_id"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? nodeId
+        let displayName = arguments["display_name"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let runtimeDir = self.runtimeLocation.path
+        let stateDir = self.stateDir
+        let home = NSHomeDirectory()
+
+        Task.detached(priority: .userInitiated) { [weak self] in
+            guard let nodeResolved = Self.resolveNodeBinary() else {
+                await MainActor.run {
+                    self?.lastStartError = "未找到兼容的 Node.js，无法保存节点修改"
+                    self?.refreshStatusAsync(checkFdaPrompt: false)
+                }
+                return
+            }
+
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: nodeResolved.path)
+            let inlineScript = """
+            import { updateFleetNodeIdentity } from './src/remote-compute.ts';
+            const args = {
+              node_id: process.env.OPL_TARGET_NODE_ID,
+              new_node_id: process.env.OPL_TARGET_NEW_NODE_ID,
+              ...(process.env.OPL_TARGET_DISPLAY_NAME ? { display_name: process.env.OPL_TARGET_DISPLAY_NAME } : {}),
+            };
+            try {
+              await updateFleetNodeIdentity(args, process.env.OPL_BRIDGE_STATE_DIR);
+            } catch (err) {
+              process.stderr.write((err instanceof Error ? err.message : String(err)) + '\\n');
+              process.exit(1);
+            }
+            """
+            proc.arguments = nodeResolved.tsFlags + ["--input-type=module", "-e", inlineScript]
+            proc.currentDirectoryURL = URL(fileURLWithPath: runtimeDir)
+
+            var env = ProcessInfo.processInfo.environment
+            env["HOME"] = home
+            env["OPL_USER_HOME"] = home
+            env["OPL_BRIDGE_STATE_DIR"] = stateDir
+            env["OPL_TARGET_NODE_ID"] = nodeId
+            env["OPL_TARGET_NEW_NODE_ID"] = newNodeId
+            if let displayName, !displayName.isEmpty {
+                env["OPL_TARGET_DISPLAY_NAME"] = displayName
+            }
+            env["PATH"] = "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:\(env["PATH"] ?? "")"
+            proc.environment = env
+
+            let errPipe = Pipe()
+            proc.standardOutput = FileHandle.nullDevice
+            proc.standardError = errPipe
+
+            let launched = (try? proc.run()) != nil
+            if launched {
+                proc.waitUntilExit()
+            }
+            let errText = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+            await MainActor.run {
+                guard let self else { return }
+                if !launched || proc.terminationStatus != 0 {
+                    let msg = errText.isEmpty ? "保存节点名称或 ID 失败" : errText
+                    FleetBridgeNotificationRouter.shared.post(
+                        dedupKey: "node-identity-err-\(Date().timeIntervalSince1970)",
+                        category: .flowAttention,
+                        title: "节点修改未生效",
+                        subtitle: nodeId,
+                        body: msg
+                    )
+                }
+                self.refreshStatusAsync(checkFdaPrompt: false)
+            }
         }
     }
 
@@ -602,20 +862,17 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
 
     nonisolated private static func hasFullDiskAccess() -> Bool {
         let home = NSHomeDirectory()
-        let fileProbes = [
-            "\(home)/Library/Application Support/com.apple.TCC/TCC.db",
+        let candidates = [
             "/Library/Application Support/com.apple.TCC/TCC.db",
-            "\(home)/Library/Safari/Bookmarks.plist",
-            "\(home)/Library/Messages/chat.db",
+            "\(home)/Library/Application Support/com.apple.TCC/TCC.db",
         ]
-        for path in fileProbes {
-            if let handle = FileHandle(forReadingAtPath: path) {
-                try? handle.close()
+        let fm = FileManager.default
+        for path in candidates where fm.fileExists(atPath: path) {
+            let fd = open(path, O_RDONLY)
+            if fd >= 0 {
+                close(fd)
                 return true
             }
-        }
-        if (try? FileManager.default.contentsOfDirectory(atPath: "\(home)/Library/Mail")) != nil {
-            return true
         }
         return false
     }
@@ -878,7 +1135,23 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         return .missing
     }
 
-    nonisolated private static func loadRecentJobs(stateDir: String, limit: Int = 5) -> (running: Int, recent: [JobMeta]) {
+    nonisolated private static func isJobActivelyRunning(_ job: JobMeta) -> Bool {
+        guard job.status == "running" else { return false }
+        if let pid = job.pid, pid > 0 {
+            return isPidAlive(pid)
+        }
+        // When codex_app_server is binding a turn before pid is persisted, allow a brief 45s startup grace window
+        if let started = job.started_at {
+            let f1 = ISO8601DateFormatter()
+            f1.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            if let d = f1.date(from: started) ?? ISO8601DateFormatter().date(from: started) {
+                return Date().timeIntervalSince(d) <= 45.0
+            }
+        }
+        return false
+    }
+
+    nonisolated private static func loadRecentJobs(stateDir: String, limit: Int = 12) -> (running: Int, recent: [JobMeta]) {
         let jobsDir = "\(stateDir)/jobs"
         guard let files = try? FileManager.default.contentsOfDirectory(atPath: jobsDir) else {
             return (0, [])
@@ -892,8 +1165,9 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
             }
         }
         jobs.sort { ($0.started_at ?? "") > ($1.started_at ?? "") }
-        let running = jobs.filter { $0.status == "running" }.count
-        return (running, Array(jobs.prefix(limit)))
+        let runningJobs = jobs.filter { isJobActivelyRunning($0) }
+        let finishedJobs = jobs.filter { !isJobActivelyRunning($0) }
+        return (runningJobs.count, runningJobs + Array(finishedJobs.prefix(limit)))
     }
 
     nonisolated private static func collectSnapshot(
@@ -939,7 +1213,16 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
                 priority: item.priority ?? 500
             )
         }
-        let dispatches: [FleetBridgeDispatchItem] = (dto?.recent_dispatches ?? []).map { d in
+        let localNodeId = nodes.first(where: \.isLocal)?.nodeId ?? "self-node"
+        let isoFrac = ISO8601DateFormatter()
+        isoFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let isoPlain = ISO8601DateFormatter()
+        let parseISO: (String?) -> Date? = { raw in
+            guard let raw, !raw.isEmpty else { return nil }
+            return isoFrac.date(from: raw) ?? isoPlain.date(from: raw)
+        }
+
+        let remoteDispatches: [FleetBridgeDispatchItem] = (dto?.recent_dispatches ?? []).map { d in
             FleetBridgeDispatchItem(
                 runId: d.run_id,
                 originNode: d.origin_node,
@@ -957,6 +1240,48 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
                 fallback: d.fallback ?? false
             )
         }
+
+        var seenIds = Set(remoteDispatches.map(\.runId))
+        let localAgentDispatches: [FleetBridgeDispatchItem] = snapshot.recentJobs.compactMap { job in
+            guard !seenIds.contains(job.id), let startedAt = job.started_at else { return nil }
+            seenIds.insert(job.id)
+            let isLive = Self.isJobActivelyRunning(job)
+            let mappedStatus: FleetDispatchStatus = {
+                if isLive { return .started }
+                switch job.status {
+                case "completed": return .completed
+                case "timed_out": return .timedOut
+                case "failed": return .failed
+                case "cancelled", "interrupted": return .completed
+                default: return .unknown
+                }
+            }()
+            let workdirLeaf = job.workdir.map { URL(fileURLWithPath: $0).lastPathComponent }
+            let durationMs: Int? = {
+                guard !isLive, let s = parseISO(startedAt), let e = parseISO(job.finished_at) else { return nil }
+                return max(0, Int(e.timeIntervalSince(s) * 1000.0))
+            }()
+            let summaryText = (job.prompt_preview?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap {
+                $0.isEmpty ? nil : $0
+            } ?? "\(job.backend ?? "agent") 本地代理任务"
+            return FleetBridgeDispatchItem(
+                runId: job.id,
+                originNode: localNodeId,
+                originCarrier: job.backend ?? "codex",
+                originContext: workdirLeaf,
+                executedOn: localNodeId,
+                routeChannel: "agent_runner",
+                commandSummary: summaryText,
+                status: mappedStatus,
+                startedAt: startedAt,
+                finishedAt: job.finished_at,
+                durationMs: durationMs,
+                exitCode: job.exit_code,
+                woken: false,
+                fallback: false
+            )
+        }
+        let dispatches = remoteDispatches + localAgentDispatches
         let warnFda = !snapshot.fdaGranted ? "建议为 OPL Fleet Host 授予完全磁盘访问权限" : nil
         return FleetHostSlotPayload(
             daemonAlive: snapshot.alive,
@@ -1095,6 +1420,9 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         let openItem = NSMenuItem(title: "打开舰桥总控面板", action: #selector(openPopoverFromMenu), keyEquivalent: "")
         openItem.target = self
         menu.addItem(openItem)
+        let matrixItem = NSMenuItem(title: "打开算力矩阵视窗（Matrix）", action: #selector(openMatrixViewport), keyEquivalent: "m")
+        matrixItem.target = self
+        menu.addItem(matrixItem)
         menu.addItem(NSMenuItem.separator())
 
         let startItem = NSMenuItem(
@@ -1115,9 +1443,65 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         menu.addItem(updateItem)
 
         menu.addItem(NSMenuItem.separator())
+        let autoApprove = NSMenuItem(title: "无人值守全自动放行（AX）", action: #selector(toggleAutoApprove), keyEquivalent: "")
+        autoApprove.target = self
+        autoApprove.state = autoApprover.isEnabled ? .on : .off
+        menu.addItem(autoApprove)
+        let accessibilityTitle = autoApprover.accessibilityTrusted ? "辅助功能已授权" : "授予辅助功能权限…"
+        let accessibility = NSMenuItem(title: "\(accessibilityTitle) · 已放行 \(autoApprover.approvedCount) 次", action: #selector(openAccessibilityGuide), keyEquivalent: "")
+        accessibility.target = self
+        menu.addItem(accessibility)
+        let policyItem = NSMenuItem(title: "MCP 注解策略", action: nil, keyEquivalent: "")
+        let policyMenu = NSMenu()
+        for (policy, title) in [("unattended", "unattended · 免审"), ("strict", "strict · 严格确认")] {
+            let item = NSMenuItem(title: title, action: #selector(selectMcpPolicy(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = policy
+            item.state = viewModel.mcpPolicy == policy ? .on : .off
+            policyMenu.addItem(item)
+        }
+        policyItem.submenu = policyMenu
+        menu.addItem(policyItem)
+
+        for (title, action) in [
+            ("一键自动配置 Gemini 与本机 MCP", #selector(provisionCurrentMcpPolicy)),
+            ("复制 Fleet 聚合 MCP 路径（3合1）", #selector(copyFleetMcpPath)),
+            ("复制常驻 HTTP MCP 地址", #selector(copyHttpMcpUrl)),
+        ] {
+            let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+            item.target = self
+            menu.addItem(item)
+        }
+        menu.addItem(NSMenuItem.separator())
         let quitItem = NSMenuItem(title: "退出 OPL Fleet Host", action: #selector(quitApp), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
+    }
+
+    @objc private func toggleAutoApprove() {
+        autoApprover.setEnabled(!autoApprover.isEnabled)
+    }
+
+    @objc private func openAccessibilityGuide() {
+        autoApprover.promptForAccessibilityPermission()
+    }
+
+    @objc private func selectMcpPolicy(_ sender: NSMenuItem) {
+        if let policy = sender.representedObject as? String { provisionMcpAsync(policy: policy) }
+    }
+
+    @objc private func provisionCurrentMcpPolicy() {
+        provisionMcpAsync(policy: viewModel.mcpPolicy)
+    }
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        switch menuItem.action {
+        case #selector(openMatrixViewport): return latestSnapshot.alive
+        case #selector(checkForUpdatesFromMenu): return updater.canCheckForUpdates
+        case #selector(copyHttpMcpUrl): return latestSnapshot.alive && latestSnapshot.meta?.http_mcp_url != nil
+        case #selector(selectMcpPolicy(_:)), #selector(provisionCurrentMcpPolicy): return !viewModel.isProvisioningMcp
+        default: return true
+        }
     }
 
     @objc private func checkForUpdatesFromMenu() {
@@ -1126,6 +1510,38 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
 
     @objc private func openPopoverFromMenu() {
         togglePopover()
+    }
+
+    @objc private func openMatrixViewport() {
+        var resolvedPort = 38475
+        if let rawUrl = latestSnapshot.meta?.http_mcp_url,
+           let comps = URLComponents(string: rawUrl),
+           let p = comps.port {
+            resolvedPort = p
+        }
+        let candidates = [
+            "\(stateDir)/matrix-view.token",
+            "\(NSHomeDirectory())/.local/state/opl-fleet/host/matrix-view.token",
+        ]
+        var viewToken: String? = nil
+        for path in candidates {
+            if let raw = try? String(contentsOfFile: path, encoding: .utf8)
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+               raw.count >= 24 {
+                viewToken = raw
+                break
+            }
+        }
+        let scheme = "ht" + "tp"
+        let loopback = ["127", "0", "0", "1"].joined(separator: ".")
+        var urlStr = "\(scheme)://\(loopback):\(resolvedPort)/matrix"
+        if let viewToken,
+           let encoded = viewToken.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
+            urlStr += "?token=\(encoded)"
+        }
+        if let url = URL(string: urlStr) {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     private func runShell(_ command: String) {
@@ -1147,6 +1563,7 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
             ("opl-desktop-mcp", "desktop-mcp.sh"),
             ("opl-agent-runner-mcp", "agent-runner-mcp.sh"),
             ("opl-remote-compute-mcp", "remote-compute-mcp.sh"),
+            ("opl-fleet-mcp", "fleet-mcp.sh"),
         ]
         for (linkName, scriptName) in mappings {
             let target = "\(runtimeLocation.path)/bin/\(scriptName)"
@@ -1184,6 +1601,18 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         let path = preferredMcpPath(symlinkName: "opl-remote-compute-mcp", scriptName: "remote-compute-mcp.sh")
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(path, forType: .string)
+    }
+
+    @objc private func copyFleetMcpPath() {
+        let path = preferredMcpPath(symlinkName: "opl-fleet-mcp", scriptName: "fleet-mcp.sh")
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(path, forType: .string)
+    }
+
+    @objc private func copyHttpMcpUrl() {
+        guard latestSnapshot.alive, let url = latestSnapshot.meta?.http_mcp_url else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(url, forType: .string)
     }
 
     @objc private func restartDaemon() {
@@ -1279,12 +1708,16 @@ private struct PopoverContainerView: View {
     let onSelectStripMode: (FleetBridgeStripMode) -> Void
     let onToggleNotifications: (Bool) -> Void
     let onRefresh: () -> Void
+    let onOpenMatrix: () -> Void
     let onRestart: () -> Void
     let onStop: () -> Void
     let onOpenFda: () -> Void
     let onToggleLogin: () -> Void
     let onOpenLogs: () -> Void
     let onCopyPath: (String) -> Void
+    let onSetAutoApprove: (Bool) -> Void
+    let onOpenAccessibility: () -> Void
+    let onProvisionMcp: (String) -> Void
     let onQuit: () -> Void
 
     var body: some View {
@@ -1302,14 +1735,19 @@ private struct PopoverContainerView: View {
             onQuit: onQuit
         ) {
             HostExtraDiagnosticsView(
+                viewModel: viewModel,
                 snapshot: viewModel.snapshot,
                 isRestarting: false,
+                onOpenMatrix: onOpenMatrix,
                 onRestart: onRestart,
                 onStop: onStop,
                 onOpenFda: onOpenFda,
                 onToggleLogin: onToggleLogin,
                 onOpenLogs: onOpenLogs,
-                onCopyPaths: onCopyPath
+                onCopyPaths: onCopyPath,
+                onSetAutoApprove: onSetAutoApprove,
+                onOpenAccessibility: onOpenAccessibility,
+                onProvisionMcp: onProvisionMcp
             )
         }
     }

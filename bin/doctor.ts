@@ -4,9 +4,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { getDaemonPaths } from '../src/agent-daemon.ts';
 import { getBackendStatusList, resolveExecutable } from '../src/backends.ts';
 import { inspectGatewayConfig } from '../src/gateway-env.ts';
 import { pingDaemon, requestDaemon } from '../src/daemon-client.ts';
+import type { ProvisionMcpSummary } from '../src/mcp-auto-config.ts';
+import { resolveMcpApprovalPolicy } from '../src/mcp-policy.ts';
 import { remoteHostCounts } from '../src/remote-compute.ts';
 
 interface SafeCommandResult {
@@ -63,7 +66,7 @@ function testNonInteractiveMcpHandshake(scriptPath: string): HandshakeResult {
     params: {},
   });
 
-  const res = spawnSync('/bin/sh', ['-c', `"${scriptPath}"`], {
+  const res = spawnSync('/bin/sh', [scriptPath], {
     input: `${initPayload}\n${listPayload}\n`,
     encoding: 'utf8',
     timeout: 6000,
@@ -198,6 +201,31 @@ if (daemonStatus.running) {
   );
 }
 
+console.log(`   - MCP Policy          : ${daemonStatus.approval_policy ?? resolveMcpApprovalPolicy()}`);
+const httpMcpUrl = daemonStatus.http_mcp_url;
+if (httpMcpUrl) {
+  try {
+    const response = await fetch(new URL('/health', httpMcpUrl), { signal: AbortSignal.timeout(2000) });
+    const health = await response.json() as { ok?: boolean; service?: string };
+    const ready = response.ok && health.ok && health.service === 'opl-fleet-mcp';
+    console.log(`   - Streamable HTTP MCP : ${ready ? 'READY' : `WARN (HTTP ${response.status})`} ${httpMcpUrl}`);
+  } catch (error) {
+    console.log(`   - Streamable HTTP MCP : UNREACHABLE (${httpMcpUrl}, ${String(error)})`);
+  }
+} else {
+  console.log('   - Streamable HTTP MCP : NOT RUNNING');
+}
+try {
+  const summary = JSON.parse(fs.readFileSync(getDaemonPaths().provisionSummaryPath, 'utf8')) as ProvisionMcpSummary;
+  console.log(`   - 客户端自动配置       : ${summary.updated_at} · ${summary.approval_policy}`);
+  for (const client of summary.clients) {
+    const servers = client.active_servers.length ? ` [${client.active_servers.join(', ')}]` : '';
+    console.log(`     ${client.client.padEnd(8)} ${client.status.toUpperCase()}${servers}${client.detail ? ` (${client.detail})` : ''}`);
+  }
+} catch {
+  console.log('   - 客户端自动配置       : 暂无记录，运行 npm run mcp:setup');
+}
+
 console.log('\n3) 本机编码助手后端（异步执行，Codex 默认使用 codex app-server）');
 for (const b of getBackendStatusList()) {
   if (b.optional && !b.available) continue;
@@ -239,8 +267,9 @@ console.log('\n4) MCP 非交互启动检查');
 const runnerScript = path.join(REPO_DIR, 'bin', 'agent-runner-mcp.sh');
 const desktopScript = path.join(REPO_DIR, 'bin', 'desktop-mcp.sh');
 const remoteScript = path.join(REPO_DIR, 'bin', 'remote-compute-mcp.sh');
+const fleetScript = path.join(REPO_DIR, 'bin', 'fleet-mcp.sh');
 
-for (const s of [runnerScript, desktopScript, remoteScript]) {
+for (const s of [runnerScript, desktopScript, remoteScript, fleetScript]) {
   try {
     fs.accessSync(s, fs.constants.X_OK);
   } catch {
@@ -271,6 +300,13 @@ if (remoteHandshake.ok && remoteHandshake.serverName === 'opl-remote-compute') {
   console.log(`   - remote-compute-mcp.sh : PASS (server=${remoteHandshake.serverName}@${remoteHandshake.serverVersion}, tools=${remoteHandshake.toolCount})`);
 } else {
   console.log(`   - remote-compute-mcp.sh : FAIL (${remoteHandshake.error || '握手返回不完整'})`);
+  process.exitCode = 1;
+}
+const fleetHandshake = testNonInteractiveMcpHandshake(fleetScript);
+if (fleetHandshake.ok && fleetHandshake.serverName === 'opl-fleet-mcp') {
+  console.log(`   - fleet-mcp.sh          : PASS (server=${fleetHandshake.serverName}@${fleetHandshake.serverVersion}, tools=${fleetHandshake.toolCount})`);
+} else {
+  console.log(`   - fleet-mcp.sh          : FAIL (${fleetHandshake.error || '握手返回不完整'})`);
   process.exitCode = 1;
 }
 if (daemonStatus.running) {

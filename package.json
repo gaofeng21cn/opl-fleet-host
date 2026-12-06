@@ -1,6 +1,6 @@
 {
   "name": "opl-fleet-host",
-  "version": "0.3.5",
+  "version": "0.3.6",
   "type": "module",
   "license": "Apache-2.0",
   "description": "Local MCP servers, macOS menu bar companion, and host daemon for Gemini for Mac desktop control and multi-CLI agent execution (Codex, Claude Code, Antigravity, and custom CLIs).",
@@ -16,7 +16,9 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "doctor": "node bin/doctor.ts",
+    "mcp:setup": "node bin/mcp-setup.ts",
     "start:runner": "node src/agent-runner-mcp.ts",
+    "start:fleet": "node src/fleet-mcp.ts",
     "start:daemon": "node src/agent-daemon.ts",
     "daemon:install": "sh bin/install-launchagent.sh install",
     "daemon:status": "sh bin/install-launchagent.sh status",

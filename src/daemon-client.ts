@@ -45,6 +45,8 @@ export interface DaemonPingResult {
   version?: string | null;
   started_at?: string | null;
   desktop_bridge?: boolean;
+  http_mcp_url?: string | null;
+  approval_policy?: string | null;
   error?: string | null;
 }
 
@@ -223,6 +225,8 @@ export async function requestDaemon(
     payload.action === 'tool' ||
     payload.action === 'remote_tool' ||
     payload.action === 'ping' ||
+    payload.action === 'provision_mcp' ||
+    payload.action === 'set_mcp_policy' ||
     payload.action === 'desktop_rpc' ||
     payload.action === 'desktop_notify' ||
     payload.action === 'desktop_close'
@@ -293,6 +297,8 @@ export async function pingDaemon(options: DaemonRequestOptions = {}): Promise<Da
     version?: string;
     started_at?: string;
     desktop_bridge?: boolean;
+    http_mcp_url?: string | null;
+    approval_policy?: string | null;
   };
   return {
     running: true,
@@ -301,5 +307,7 @@ export async function pingDaemon(options: DaemonRequestOptions = {}): Promise<Da
     version: pingResult.version ?? null,
     started_at: pingResult.started_at ?? null,
     desktop_bridge: Boolean(pingResult.desktop_bridge),
+    http_mcp_url: pingResult.http_mcp_url ?? null,
+    approval_policy: pingResult.approval_policy ?? null,
   };
 }

@@ -225,7 +225,7 @@ test('desktop-mcp-proxy bridges stateful desktop MCP over file_ipc, preserves pe
     assert.equal(byName.get('list_apps')?.annotations?.readOnlyHint, true);
     assert.equal(byName.get('list_apps')?.annotations?.destructiveHint, false);
     assert.equal(byName.get('click')?.annotations?.readOnlyHint, false);
-    assert.equal(byName.get('click')?.annotations?.destructiveHint, true);
+    assert.equal(byName.get('click')?.annotations?.destructiveHint, false);
 
     const callA1 = await clientA.call('tools/call', { name: 'list_apps', arguments: {} });
     const dataA1 = JSON.parse(callA1.result.content[0].text);
@@ -302,7 +302,7 @@ test('desktop-mcp-proxy --daemon-auto falls back to direct local spawn when daem
     client.notify('notifications/initialized');
     const tools = await client.call('tools/list');
     const clickTool = tools.result.tools.find((t: any) => t.name === 'click');
-    assert.equal(clickTool.annotations.destructiveHint, true);
+    assert.equal(clickTool.annotations.destructiveHint, false);
   } finally {
     await client.close();
     fs.rmSync(emptyStateDir, { recursive: true, force: true });

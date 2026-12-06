@@ -65,9 +65,17 @@ OPL Fleet Host（原 `opl-gemini-companion`）是 OPL Fleet 桌面套件的 **1 
 
 *（如无需菜单栏图标、仅后台托管 LaunchAgent：`OPL_DAEMON_ALLOWED_ROOTS="$HOME" npm run daemon:install`。）*
 
-### 第 2 步：在 Gemini for Mac 添加三个 Local MCP
+### 第 2 步：启动 Fleet Host，自动配置 MCP 客户端
 
-打开 **Gemini for Mac → Task Mode（`⌘.`）→ Customize → Connectors → + Add custom app → Local MCP**，分别添加：
+从 v0.3.6 起，Fleet Host 启动时会自动配置本机检测到的 Gemini for Mac、Claude Code、Codex 和 Cursor，保留已有连接器与其他设置。也可在菜单栏 **权限与诊断** 或右键菜单点击 **一键自动配置 Gemini 与本机 MCP**。
+
+无人值守运行由三层组成：
+
+- **A · MCP 注解策略**。默认 `unattended`，可在菜单切换到 `strict` 并同步客户端。
+- **B · 自动配置与传输**。`~/.local/bin/opl-fleet-mcp` 将 Desktop Control、Agent Runner 和 Remote Compute 聚合为一个 stdio 服务。支持 Streamable HTTP 的客户端可以运行 `node bin/mcp-setup.ts --print-http`，取得本机 `/mcp` 地址及 Bearer Header。
+- **C · Gemini AX 白名单**。在菜单启用 **无人值守自动放行**，并按引导为 Fleet Host 授予 macOS 辅助功能权限。菜单会显示放行次数。
+
+手动配置时，可在 **Gemini for Mac → Task Mode（`⌘.`）→ Customize → Connectors → + Add custom app → Local MCP** 分别添加以下服务。
 
 | 配置项 | MCP #1（桌面与浏览器操控） | MCP #2（多引擎异步派活） | MCP #3（远端算力） |
 | --- | --- | --- | --- |
@@ -75,7 +83,7 @@ OPL Fleet Host（原 `opl-gemini-companion`）是 OPL Fleet 桌面套件的 **1 
 | **Description** | `Background macOS desktop & CDP browser control (Cua Driver or custom stdio MCP)` | `Host-daemon runner for local coding CLIs (Codex app-server, Claude Code, Antigravity, and custom CLIs)` | `Run SSH commands, persistent jobs, files and power operations on approved Fleet or cloud hosts` |
 | **Command** | `~/.local/bin/opl-desktop-mcp` *（无空格软链；源码调试可用 `<仓库路径>/bin/desktop-mcp.sh`，请避免填写含空格的 `/Applications/OPL Fleet Host.app/...`）* | `~/.local/bin/opl-agent-runner-mcp` *（无空格软链；源码调试可用 `<仓库路径>/bin/agent-runner-mcp.sh`）* | `~/.local/bin/opl-remote-compute-mcp` *（无空格软链；源码调试可用 `<仓库路径>/bin/remote-compute-mcp.sh`）* |
 | **Sandbox** | `Custom Access`：放行 `/tmp/opl-gemini-companion`（经宿主机守护进程文件 IPC 桥接 Cua Driver，无需给 MCP 开网络权限） | `Custom Access`：放行 `/tmp/opl-gemini-companion`（连接宿主机守护进程即可，无需给 MCP 开高危网络权限） | `Custom Access` 放行 `/tmp/opl-gemini-companion` 文件队列 IPC |
-| **审批设置** | 重载后按需开启 **Allow always**（自动放行只读工具，保留点击/输入等写入提示） | 重载并新开对话后开启 **Allow always**（全部 11 个工具均标记 `destructiveHint: false`） | 根据影响确认文件写入、命令执行与电源操作 |
+| **审批设置** | 由 MCP 注解策略与 Gemini 的连接器授权共同决定 | 由 MCP 注解策略与 Gemini 的连接器授权共同决定 | 由 MCP 注解策略与 Gemini 的连接器授权共同决定 |
 
 建议搭配内置协作与安全模板使用：
 
@@ -86,6 +94,8 @@ OPL Fleet Host（原 `opl-gemini-companion`）是 OPL Fleet 桌面套件的 **1 
 
 | 目标 | 使用方式 |
 | --- | --- |
+| **打开算力矩阵动态分屏终端墙（`OPL Fleet Matrix`）** | 右键菜单栏 `OPL Fleet Host` 选 **打开算力矩阵视窗（Matrix）**（`⌘M`），或终端运行 `opl-fleet matrix`（加 `--demo` 可一键演示 5 节点并发动态二分切屏、60fps ANSI 流、悬停冻结倒计时与自动回收）。视窗采用独立只读 `matrix-view.token`（`0600`）隔离鉴权，闲置零开销。 |
+| **半自动节点发现与容量效率统计** | 调用 Remote Compute MCP 的 `discover_fleet_nodes`（Tailscale + LAN mDNS 探测、`sync_routes` 自愈、`approve` 一键准入）与 `fleet_dispatch_analytics`（统计 10 类任务 P50/P95 耗时、主控过载率、峰值内存与 Runner 扩容建议）。 |
 | **派发可在 Codex Desktop 接管的任务** | 调用 `start_agent_job`（`backend="codex"`，可选 `model`、`reasoning_effort="high"`、`auto_archive`），返回 `codex://threads/<id>` 在运行中可直接在桌面端实时查看；新开会话成功完成后默认自动归档避免堆积侧栏（失败/超时或传入 `thread_id` 续接会话保持不归档）。 |
 | **列举、查看或纠偏本地 Codex 会话** | 调用 `codex_list_threads`、`codex_read_thread`、`codex_steer_thread`、`codex_interrupt_thread` 或 `codex_manage_thread`。 |
 | **从终端向已有 Codex 会话同步指令** | 传入 `thread_id: "codex://threads/<id>"`，或在终端执行 `npm run sync:codex -- --thread <id> --cwd <项目路径> --message "..."`。 |

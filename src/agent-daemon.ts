@@ -6,16 +6,29 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { DesktopBridgeManager } from './desktop-daemon-bridge.ts';
 import { JobManager } from './job-store.ts';
-import { executeRunnerTool } from './runner-core.ts';
+import { matrixBus } from './matrix-bus.ts';
+import { provisionMcpClients, type ProvisionClientId } from './mcp-auto-config.ts';
+import {
+  DEFAULT_MCP_HTTP_PORT,
+  startMcpHttpServer,
+  type RunningMcpHttpServer,
+} from './mcp-http-server.ts';
+import {
+  resolveMcpApprovalPolicy,
+  writePersistedMcpPolicyState,
+  type McpApprovalPolicy,
+} from './mcp-policy.ts';
 import {
   executeRemoteComputeTool,
+  hasLocalFullDiskAccess,
   probeFleetNodesForBridge,
   reapInflightRemoteJobsOnce,
   refreshFuelQuotaCacheOnce,
 } from './remote-compute.ts';
+import { executeRunnerTool } from './runner-core.ts';
 import type { RunnerToolArgs } from './runner-core.ts';
 
-const DAEMON_VERSION = '0.3.5';
+export const DAEMON_VERSION = '0.3.6';
 const MAX_RPC_LINE_BYTES = 32 * 1024 * 1024;
 export const DEFAULT_BRIDGE_STATE_DIR = '/tmp/opl-gemini-companion';
 const DEFAULT_STATE_KEEPALIVE_MS = 60_000;
@@ -24,12 +37,17 @@ export interface DaemonPaths {
   stateRoot: string;
   socketPath: string;
   tokenPath: string;
+  httpTokenPath: string;
+  matrixViewTokenPath: string;
   metaPath: string;
+  provisionSummaryPath: string;
   ipcDir: string;
   ipcReqDir: string;
   ipcResDir: string;
   persistentStateDir: string | null;
   persistentTokenPath: string | null;
+  persistentHttpTokenPath: string | null;
+  persistentMatrixViewTokenPath: string | null;
   persistentMetaPath: string | null;
 }
 
@@ -40,6 +58,8 @@ export interface DaemonMeta {
   socket_path: string | null;
   ipc_dir: string | null;
   allowed_roots: string | null;
+  http_mcp_url?: string | null;
+  approval_policy?: McpApprovalPolicy;
 }
 
 export interface DaemonRpcRequest {
@@ -51,6 +71,9 @@ export interface DaemonRpcRequest {
   session_id?: string;
   message?: Record<string, unknown>;
   timeout_ms?: number;
+  approval_policy?: McpApprovalPolicy;
+  auto_approve_ui?: boolean;
+  targets?: ProvisionClientId[];
 }
 
 export interface DaemonRpcResponse {
@@ -65,6 +88,10 @@ export interface StartDaemonOptions {
   persistentStateDir?: string | null;
   enableUnixSocket?: boolean;
   enableFileIpc?: boolean;
+  enableHttpMcp?: boolean;
+  httpHost?: string;
+  httpPort?: number;
+  autoProvisionMcp?: boolean;
   ipcPollMs?: number;
   stateKeepaliveMs?: number;
 }
@@ -73,6 +100,9 @@ export interface RunningDaemon {
   meta: DaemonMeta;
   paths: DaemonPaths;
   token: string;
+  httpToken: string;
+  matrixViewToken: string;
+  httpServer: RunningMcpHttpServer | null;
   jobManager: JobManager;
   refreshStateFiles: () => void;
   stop: () => Promise<void>;
@@ -109,12 +139,17 @@ export function getDaemonPaths(
     stateRoot,
     socketPath: process.env.OPL_DAEMON_SOCKET || path.join(stateRoot, 'daemon.sock'),
     tokenPath: path.join(stateRoot, 'daemon.token'),
+    httpTokenPath: path.join(stateRoot, 'mcp-http.token'),
+    matrixViewTokenPath: path.join(stateRoot, 'matrix-view.token'),
     metaPath: path.join(stateRoot, 'daemon.json'),
+    provisionSummaryPath: path.join(stateRoot, 'mcp-provision.json'),
     ipcDir,
     ipcReqDir: path.join(ipcDir, 'req'),
     ipcResDir: path.join(ipcDir, 'res'),
     persistentStateDir,
     persistentTokenPath: persistentStateDir ? path.join(persistentStateDir, 'daemon.token') : null,
+    persistentHttpTokenPath: persistentStateDir ? path.join(persistentStateDir, 'mcp-http.token') : null,
+    persistentMatrixViewTokenPath: persistentStateDir ? path.join(persistentStateDir, 'matrix-view.token') : null,
     persistentMetaPath: persistentStateDir ? path.join(persistentStateDir, 'daemon.json') : null,
   };
 }
@@ -140,22 +175,26 @@ function readValidToken(filePath: string | null): string | null {
   }
 }
 
-function ensureToken(paths: DaemonPaths): string {
+function ensureTokenPair(
+  stateTokenPath: string,
+  persistentTokenPath: string | null,
+  persistentStateDir: string | null,
+): string {
   const token =
-    readValidToken(paths.persistentTokenPath) ??
-    readValidToken(paths.tokenPath) ??
+    readValidToken(persistentTokenPath) ??
+    readValidToken(stateTokenPath) ??
     crypto.randomBytes(32).toString('hex');
-  atomicWriteText(paths.tokenPath, `${token}\n`);
-  if (paths.persistentStateDir && paths.persistentTokenPath) {
+  atomicWriteText(stateTokenPath, `${token}\n`);
+  if (persistentStateDir && persistentTokenPath) {
     try {
-      fs.mkdirSync(paths.persistentStateDir, { recursive: true, mode: 0o700 });
-      assertSafeOwnedDirectory(paths.persistentStateDir);
+      fs.mkdirSync(persistentStateDir, { recursive: true, mode: 0o700 });
+      assertSafeOwnedDirectory(persistentStateDir);
       try {
-        fs.chmodSync(paths.persistentStateDir, 0o700);
+        fs.chmodSync(persistentStateDir, 0o700);
       } catch {
         // ignore
       }
-      atomicWriteText(paths.persistentTokenPath, `${token}\n`);
+      atomicWriteText(persistentTokenPath, `${token}\n`);
     } catch {
       // keep /tmp mirror active even if persistent home dir is read-only in a restricted environment
     }
@@ -216,6 +255,10 @@ export async function startAgentDaemon({
   persistentStateDir,
   enableUnixSocket = process.env.OPL_DAEMON_DISABLE_UNIX_SOCKET !== '1',
   enableFileIpc = process.env.OPL_DAEMON_DISABLE_FILE_IPC !== '1',
+  enableHttpMcp,
+  httpHost = process.env.OPL_MCP_HTTP_HOST || '127.0.0.1',
+  httpPort,
+  autoProvisionMcp,
   ipcPollMs = 40,
   stateKeepaliveMs = DEFAULT_STATE_KEEPALIVE_MS,
 }: StartDaemonOptions = {}): Promise<RunningDaemon> {
@@ -236,10 +279,78 @@ export async function startAgentDaemon({
   sweepStaleIpcFiles(paths.ipcReqDir);
   sweepStaleIpcFiles(paths.ipcResDir);
 
-  const token = ensureToken(paths);
+  const token = ensureTokenPair(paths.tokenPath, paths.persistentTokenPath, paths.persistentStateDir);
+  const httpToken = ensureTokenPair(
+    paths.httpTokenPath,
+    paths.persistentHttpTokenPath,
+    paths.persistentStateDir,
+  );
+  const matrixViewToken = ensureTokenPair(
+    paths.matrixViewTokenPath,
+    paths.persistentMatrixViewTokenPath,
+    paths.persistentStateDir,
+  );
   const jobManager = new JobManager(stateRoot);
   const desktopBridge = new DesktopBridgeManager();
   const startedAt = new Date().toISOString();
+
+  const isDefaultProductionState = path.resolve(stateRoot) === path.resolve(DEFAULT_BRIDGE_STATE_DIR);
+  const envPortRaw = (process.env.OPL_MCP_HTTP_PORT || '').trim();
+  const resolvedHttpPort =
+    httpPort !== undefined
+      ? httpPort
+      : envPortRaw !== ''
+        ? Number(envPortRaw)
+        : DEFAULT_MCP_HTTP_PORT;
+  const shouldStartHttpMcp =
+    enableHttpMcp !== undefined
+      ? enableHttpMcp
+      : process.env.OPL_DISABLE_HTTP_MCP === '1'
+        ? false
+        : httpPort !== undefined || envPortRaw !== '' || isDefaultProductionState;
+
+  let httpServer: RunningMcpHttpServer | null = null;
+  if (shouldStartHttpMcp && Number.isFinite(resolvedHttpPort) && resolvedHttpPort >= 0) {
+    try {
+      httpServer = await startMcpHttpServer({
+        host: httpHost,
+        port: resolvedHttpPort,
+        tokens: [httpToken, token],
+        matrixViewTokens: [matrixViewToken],
+        jobManager,
+        desktopBridge,
+        version: DAEMON_VERSION,
+      });
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (enableHttpMcp === true || httpPort !== undefined) {
+        throw err;
+      }
+      process.stderr.write(
+        `[opl-agent-daemon] HTTP MCP server skipped (${code || (err instanceof Error ? err.message : String(err))}).\n`,
+      );
+    }
+  }
+
+  function runAutoProvisionOnce(options?: {
+    approvalPolicy?: McpApprovalPolicy;
+    targets?: ProvisionClientId[];
+  }) {
+    const summary = provisionMcpClients({
+      approvalPolicy: options?.approvalPolicy ?? resolveMcpApprovalPolicy(),
+      httpMcpUrl: httpServer?.mcpUrl ?? null,
+      ...(options?.targets ? { targets: options.targets } : {}),
+    });
+    try {
+      atomicWriteJson(paths.provisionSummaryPath, summary);
+      if (paths.persistentStateDir) {
+        atomicWriteJson(path.join(paths.persistentStateDir, 'mcp-provision.json'), summary);
+      }
+    } catch {
+      // ignore summary persistence issues
+    }
+    return summary;
+  }
 
   async function handleRpc(req: DaemonRpcRequest): Promise<DaemonRpcResponse> {
     if (!req || typeof req !== 'object') {
@@ -258,10 +369,46 @@ export async function startAgentDaemon({
           version: DAEMON_VERSION,
           started_at: startedAt,
           desktop_bridge: true,
+          http_mcp_url: httpServer?.mcpUrl ?? null,
+          approval_policy: resolveMcpApprovalPolicy(),
           desktop: desktopBridge.getStatus(),
           codex: jobManager.sharedCodexClient?.getStats?.() ?? null,
         },
       };
+    }
+    if (req.action === 'provision_mcp') {
+      try {
+        const summary = runAutoProvisionOnce({
+          approvalPolicy: req.approval_policy,
+          targets: req.targets,
+        });
+        return { id: req.id ?? null, ok: true, result: summary };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        return { id: req.id ?? null, ok: false, error: message };
+      }
+    }
+    if (req.action === 'set_mcp_policy') {
+      try {
+        const persisted = writePersistedMcpPolicyState({
+          ...(req.approval_policy ? { approval_policy: req.approval_policy } : {}),
+          ...(typeof req.auto_approve_ui === 'boolean' ? { auto_approve_ui: req.auto_approve_ui } : {}),
+        });
+        meta.approval_policy = resolveMcpApprovalPolicy();
+        refreshStateFiles();
+        const provision =
+          req.approval_policy && isDefaultProductionState
+            ? runAutoProvisionOnce({ approvalPolicy: req.approval_policy })
+            : null;
+        return {
+          id: req.id ?? null,
+          ok: true,
+          result: { policy: persisted, approval_policy: meta.approval_policy, provision },
+        };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        return { id: req.id ?? null, ok: false, error: message };
+      }
     }
     if (req.action === 'desktop_rpc') {
       try {
@@ -384,6 +531,7 @@ export async function startAgentDaemon({
       server = null;
       const errCode = (err as NodeJS.ErrnoException)?.code;
       if (!enableFileIpc || (errCode !== 'EPERM' && errCode !== 'EACCES')) {
+        if (httpServer) await httpServer.stop().catch(() => {});
         throw err;
       }
       process.stderr.write(
@@ -463,11 +611,14 @@ export async function startAgentDaemon({
     socket_path: socketActive ? paths.socketPath : null,
     ipc_dir: enableFileIpc ? paths.ipcDir : null,
     allowed_roots: process.env.OPL_DAEMON_ALLOWED_ROOTS || null,
+    http_mcp_url: httpServer?.mcpUrl ?? null,
+    approval_policy: resolveMcpApprovalPolicy(),
   };
 
   let closed = false;
   function refreshStateFiles(): void {
     if (closed) return;
+    meta.approval_policy = resolveMcpApprovalPolicy();
     const now = new Date();
     try {
       fs.mkdirSync(paths.stateRoot, { recursive: true, mode: 0o700 });
@@ -484,9 +635,13 @@ export async function startAgentDaemon({
       if (readValidToken(paths.tokenPath) !== token) {
         atomicWriteText(paths.tokenPath, `${token}\n`);
       }
-      if (!fs.existsSync(paths.metaPath)) {
-        atomicWriteJson(paths.metaPath, meta);
+      if (readValidToken(paths.httpTokenPath) !== httpToken) {
+        atomicWriteText(paths.httpTokenPath, `${httpToken}\n`);
       }
+      if (readValidToken(paths.matrixViewTokenPath) !== matrixViewToken) {
+        atomicWriteText(paths.matrixViewTokenPath, `${matrixViewToken}\n`);
+      }
+      atomicWriteJson(paths.metaPath, meta);
       if (paths.persistentStateDir && paths.persistentTokenPath && paths.persistentMetaPath) {
         fs.mkdirSync(paths.persistentStateDir, { recursive: true, mode: 0o700 });
         assertSafeOwnedDirectory(paths.persistentStateDir);
@@ -498,9 +653,19 @@ export async function startAgentDaemon({
         if (readValidToken(paths.persistentTokenPath) !== token) {
           atomicWriteText(paths.persistentTokenPath, `${token}\n`);
         }
-        if (!fs.existsSync(paths.persistentMetaPath)) {
-          atomicWriteJson(paths.persistentMetaPath, meta);
+        if (
+          paths.persistentHttpTokenPath &&
+          readValidToken(paths.persistentHttpTokenPath) !== httpToken
+        ) {
+          atomicWriteText(paths.persistentHttpTokenPath, `${httpToken}\n`);
         }
+        if (
+          paths.persistentMatrixViewTokenPath &&
+          readValidToken(paths.persistentMatrixViewTokenPath) !== matrixViewToken
+        ) {
+          atomicWriteText(paths.persistentMatrixViewTokenPath, `${matrixViewToken}\n`);
+        }
+        atomicWriteJson(paths.persistentMetaPath, meta);
       }
     } catch {
       // ignore transient filesystem errors during background keepalive
@@ -511,9 +676,13 @@ export async function startAgentDaemon({
       paths.ipcReqDir,
       paths.ipcResDir,
       paths.tokenPath,
+      paths.httpTokenPath,
+      paths.matrixViewTokenPath,
       paths.metaPath,
       paths.persistentStateDir,
       paths.persistentTokenPath,
+      paths.persistentHttpTokenPath,
+      paths.persistentMatrixViewTokenPath,
       paths.persistentMetaPath,
     ]) {
       if (!target) continue;
@@ -525,17 +694,25 @@ export async function startAgentDaemon({
     }
   }
 
-  atomicWriteJson(paths.metaPath, meta);
-  if (paths.persistentStateDir && paths.persistentMetaPath) {
-    try {
-      fs.mkdirSync(paths.persistentStateDir, { recursive: true, mode: 0o700 });
-      assertSafeOwnedDirectory(paths.persistentStateDir);
-      atomicWriteJson(paths.persistentMetaPath, meta);
-    } catch {
-      // ignore
-    }
-  }
   refreshStateFiles();
+
+  const shouldAutoProvision =
+    autoProvisionMcp !== undefined
+      ? autoProvisionMcp
+      : isDefaultProductionState && process.env.OPL_AUTO_PROVISION_MCP !== '0';
+  if (shouldAutoProvision) {
+    setImmediate(() => {
+      if (closed) return;
+      try {
+        const startupTargets: ProvisionClientId[] = hasLocalFullDiskAccess()
+          ? ['gemini', 'claude', 'codex', 'cursor']
+          : ['claude', 'codex', 'cursor'];
+        runAutoProvisionOnce({ targets: startupTargets });
+      } catch {
+        // never crash daemon on optional client config provisioning
+      }
+    });
+  }
 
   let stateKeepaliveTimer: ReturnType<typeof setInterval> | null = null;
   if (stateKeepaliveMs > 0) {
@@ -581,6 +758,13 @@ export async function startAgentDaemon({
         // ignore
       }
     }
+    if (httpServer) {
+      try {
+        await httpServer.stop();
+      } catch {
+        // ignore
+      }
+    }
     if (server) {
       const closingServer = server;
       await new Promise<void>((resolve) => closingServer.close(() => resolve()));
@@ -590,6 +774,7 @@ export async function startAgentDaemon({
     } catch {
       // ignore
     }
+    matrixBus.shutdown();
     try {
       await jobManager.shutdown();
     } catch {
@@ -609,6 +794,9 @@ export async function startAgentDaemon({
     meta,
     paths,
     token,
+    httpToken,
+    matrixViewToken,
+    httpServer,
     jobManager,
     refreshStateFiles,
     stop,
@@ -618,7 +806,7 @@ export async function startAgentDaemon({
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const daemon = await startAgentDaemon();
   process.stderr.write(
-    `[opl-agent-daemon] listening pid=${daemon.meta.pid} socket=${daemon.meta.socket_path || 'disabled'} ipc=${daemon.meta.ipc_dir || 'disabled'}\n`,
+    `[opl-agent-daemon] listening pid=${daemon.meta.pid} socket=${daemon.meta.socket_path || 'disabled'} ipc=${daemon.meta.ipc_dir || 'disabled'} http=${daemon.meta.http_mcp_url || 'disabled'} policy=${daemon.meta.approval_policy}\n`,
   );
 
   const shutdown = async (signal: string) => {

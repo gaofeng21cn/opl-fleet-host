@@ -7,8 +7,21 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { getCompanionConfigPath } from './gateway-env.ts';
+import {
+  resolveMcpApprovalPolicy,
+  resolveRemoteToolDestructiveHint,
+  type McpApprovalPolicy,
+} from './mcp-policy.ts';
 import { resolveExecutable } from './backends.ts';
+import { matrixBus } from './matrix-bus.ts';
 import { REMOTE_WORKER } from './remote-compute-worker.ts';
+import {
+  classifyTaskCategory,
+  extractWorkerMetricsTrailer,
+  inferAdvisoryPrefer,
+  WORKER_METRICS_TRAILER_PREFIX,
+  type WorkerResourceMetrics,
+} from './task-telemetry.ts';
 import {
   readInflightRemoteJobs,
   recordBridgeDispatchAndNotify,
@@ -49,6 +62,15 @@ interface HostSelectionInfo {
   score: number;
   selection_status: string;
   woken: boolean;
+  wake_ms?: number;
+  auto_prefer_applied?: boolean;
+  effective_prefer?: string[];
+}
+
+interface RunStreamHooks {
+  onStdout?: (chunk: string) => void;
+  onStderr?: (chunk: string) => void;
+  stderrLimit?: number;
 }
 
 const HOST_ID = /^[a-z0-9][a-z0-9._-]{0,62}$/i;
@@ -189,17 +211,31 @@ function commandEnv(): NodeJS.ProcessEnv {
   };
 }
 
-function run(executable: string, args: string[], timeoutMs: number, limit: number, input?: Buffer, env = commandEnv(), cwd?: string): Promise<ProcessResult> {
+function run(
+  executable: string,
+  args: string[],
+  timeoutMs: number,
+  limit: number,
+  input?: Buffer,
+  env = commandEnv(),
+  cwd?: string,
+  hooks?: RunStreamHooks,
+): Promise<ProcessResult> {
   return new Promise((resolve) => {
     const child = spawn(executable, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], detached: true });
     let timedOut = false;
     let missing = false;
-    const capture = (stream: NodeJS.ReadableStream) => {
+    const capture = (stream: NodeJS.ReadableStream, maxBytes: number, onChunk?: (text: string) => void) => {
       const chunks: Buffer[] = [];
       let length = 0;
       let truncated = false;
+      const decoder = onChunk ? new TextDecoder('utf-8', { ignoreBOM: true }) : null;
       stream.on('data', (chunk: Buffer) => {
-        const remaining = limit - length;
+        if (decoder && onChunk) {
+          const decoded = decoder.decode(chunk, { stream: true });
+          if (decoded) onChunk(decoded);
+        }
+        const remaining = maxBytes - length;
         if (chunk.length > remaining) truncated = true;
         if (remaining > 0) {
           const part = chunk.subarray(0, remaining);
@@ -207,10 +243,16 @@ function run(executable: string, args: string[], timeoutMs: number, limit: numbe
           length += part.length;
         }
       });
+      stream.once('end', () => {
+        if (decoder && onChunk) {
+          const tail = decoder.decode();
+          if (tail) onChunk(tail);
+        }
+      });
       return { bytes: () => Buffer.concat(chunks, length), truncated: () => truncated };
     };
-    const out = capture(child.stdout);
-    const err = capture(child.stderr);
+    const out = capture(child.stdout, limit, hooks?.onStdout);
+    const err = capture(child.stderr, hooks?.stderrLimit ?? limit, hooks?.onStderr);
     child.once('error', () => { missing = true; });
     const timer = setTimeout(() => {
       timedOut = true;
@@ -264,8 +306,8 @@ async function selectRoute(host: Host, timeoutMs = 1000) {
   return { alias: defaultAlias, channel: defaultAlias ? 'tailscale_or_ssh' as const : null };
 }
 
-function ssh(alias: string, command: string, timeoutMs: number, limit: number, input?: Buffer) {
-  return run('ssh', [...SSH_FLAGS, alias, command], timeoutMs, limit, input);
+function ssh(alias: string, command: string, timeoutMs: number, limit: number, input?: Buffer, hooks?: RunStreamHooks) {
+  return run('ssh', [...SSH_FLAGS, alias, command], timeoutMs, limit, input, commandEnv(), undefined, hooks);
 }
 
 async function probeSsh(host: Host, budgetMs = 5000) {
@@ -316,29 +358,149 @@ export async function executeRemoteComputeTool(name: string, rawArgs: unknown = 
   if (name === 'select_remote_host') {
     return selectRemoteHost(hosts, args);
   }
+  if (name === 'discover_fleet_nodes') {
+    return executeFleetDiscoverTool(args);
+  }
+  if (name === 'fleet_dispatch_analytics') {
+    return executeFleetAnalyticsTool(args);
+  }
   const allowAuto = name === 'remote_exec' || name === 'remote_job_start' || name === 'remote_repo_run';
   const { host, selection } = await resolveTargetHost(hosts, args, allowAuto);
   if (name === 'remote_host_power') return hostPower(host, args);
 
   const cwd = optionalString(args.cwd, 'cwd');
   const requires = args.requires === undefined ? [] : stringList(args.requires, 'requires');
-  const prefer = args.prefer === undefined ? [] : stringList(args.prefer, 'prefer');
+  const explicitPrefer = args.prefer === undefined ? [] : stringList(args.prefer, 'prefer');
+  const prefer = explicitPrefer.length ? explicitPrefer : (selection?.effective_prefer ?? []);
+  const autoPreferApplied = explicitPrefer.length === 0 && Boolean(selection?.auto_prefer_applied);
+  const hostSecrets = hostPrivateSecrets(host);
+
   if (name === 'remote_exec') {
     const argv = commandArguments(args, blacklist, true);
     const timeout = integer(args.timeout_sec, 30, 1, 600, 'timeout_sec');
     const limit = integer(args.max_output_bytes, 32768, 1, MAX_OUTPUT, 'max_output_bytes');
     const summary = redactRouteText(host, summarizeCommand(args));
+    const taskCategory = classifyTaskCategory(summary, { argv, cwd, prefer, requires });
     const leaseSetup = await maybeAcquireLease(host, args, Math.max(300, timeout + 120), 'rc-exec');
     let leaseReleased: boolean | undefined;
     const startedAt = new Date().toISOString();
+    const execRunId = 'rc-exec-' + randomBytes(6).toString('hex');
+    const prov = resolveOriginProvenance(args);
+    const trimmedCmd = summary.trim();
+    const isQuickProbe =
+      trimmedCmd === 'true' || trimmedCmd === 'pwd' || trimmedCmd === 'hostname' || trimmedCmd === 'uname -a' ||
+      (trimmedCmd.startsWith('printf ') && /(-ok|job-done|probe|ping)/.test(trimmedCmd));
+    if (!isQuickProbe) {
+      matrixBus.startPane(
+        {
+          paneId: execRunId,
+          executedOn: host.id,
+          routeChannel: host.isLocal ? 'local' : 'ssh',
+          originCarrier: prov.originCarrier,
+          originContext: prov.originContext || (cwd ? path.basename(cwd) : null),
+          taskCategory,
+          commandSummary: summary,
+          startedAt,
+          woken: selection?.woken === true,
+        },
+        hostSecrets,
+      );
+      registerInflightRemoteJob({
+        job_id: execRunId,
+        run_id: execRunId,
+        kind: 'exec',
+        host_id: host.id,
+        started_at: startedAt,
+        summary,
+        cwd,
+        origin_node: prov.originNode,
+        origin_carrier: prov.originCarrier,
+        origin_context: prov.originContext ?? undefined,
+        route_channel: host.isLocal ? 'local' : null,
+        woken: selection?.woken === true,
+      });
+      recordBridgeDispatchAndNotify(
+        {
+          run_id: execRunId,
+          origin_node: prov.originNode,
+          origin_carrier: prov.originCarrier,
+          origin_context: prov.originContext || (cwd ? path.basename(cwd) : null),
+          executed_on: host.id,
+          route_channel: host.isLocal ? 'local' : null,
+          command_summary: summary,
+          status: 'started',
+          started_at: startedAt,
+          finished_at: startedAt,
+          duration_ms: 0,
+          exit_code: null,
+          woken: selection?.woken === true,
+          fallback: false,
+        },
+        { isBackgroundOrRepoJob: false },
+      );
+    }
+    let recordedTerminal = false;
+    let stderrHold = '';
+    const streamHooks: RunStreamHooks = {
+      stderrLimit: limit + 4096,
+      ...(isQuickProbe
+        ? {}
+        : {
+            onStdout: (chunk) => matrixBus.appendChunk(execRunId, 'stdout', chunk, hostSecrets),
+            onStderr: (chunk) => {
+              stderrHold += chunk;
+              const markerIdx = stderrHold.indexOf(WORKER_METRICS_TRAILER_PREFIX);
+              if (markerIdx !== -1) {
+                const before = stderrHold.slice(0, markerIdx);
+                if (before) matrixBus.appendChunk(execRunId, 'stderr', before, hostSecrets);
+                stderrHold = '';
+                return;
+              }
+              const nlIdx = stderrHold.lastIndexOf('\n');
+              if (nlIdx !== -1) {
+                const emitPart = stderrHold.slice(0, nlIdx + 1);
+                stderrHold = stderrHold.slice(nlIdx + 1);
+                if (emitPart) matrixBus.appendChunk(execRunId, 'stderr', emitPart, hostSecrets);
+              }
+            },
+          }),
+    };
     try {
-      const { result, channel } = await runWorker(host, 'exec', { argv, cwd, timeout }, timeout * 1000 + 500, limit);
+      const { result, channel } = await runWorker(
+        host,
+        'exec',
+        { argv, cwd, timeout, emit_metrics: true },
+        timeout * 1000 + 500,
+        limit,
+        undefined,
+        streamHooks,
+      );
+      if (!isQuickProbe && stderrHold && !stderrHold.includes(WORKER_METRICS_TRAILER_PREFIX)) {
+        matrixBus.appendChunk(execRunId, 'stderr', stderrHold, hostSecrets);
+      }
+      const rawFullStderr = result.stderr.toString('utf8');
+      const { cleanStderr: strippedStderrStr, metrics } = extractWorkerMetricsTrailer(rawFullStderr);
+      const strippedStderrBuf = Buffer.from(strippedStderrStr, 'utf8');
+      const stderrTruncated = strippedStderrBuf.length > limit;
+      const boundedStderrBuf = stderrTruncated ? strippedStderrBuf.subarray(0, limit) : strippedStderrBuf;
+
       const finishedAt = new Date().toISOString();
       const timedOut = result.timedOut || result.code === 124;
-      const prov = resolveOriginProvenance(args);
+      const finalStatus = timedOut ? 'timed_out' : result.code === 0 ? 'completed' : 'failed';
+      if (!isQuickProbe) {
+        unregisterInflightRemoteJob(execRunId);
+        matrixBus.completePane({
+          paneId: execRunId,
+          status: finalStatus,
+          exitCode: result.code,
+          finishedAt,
+          peakRssMb: metrics.peak_rss_mb ?? null,
+        });
+      }
+      recordedTerminal = true;
       await recordFleetRunHistory(host, {
-        runId: 'rc-exec-' + randomBytes(6).toString('hex'),
-        status: timedOut ? 'timed_out' : result.code === 0 ? 'completed' : 'failed',
+        runId: execRunId,
+        status: finalStatus,
         summary,
         cwd,
         exitCode: result.code,
@@ -349,26 +511,54 @@ export async function executeRemoteComputeTool(name: string, rawArgs: unknown = 
         score: selection?.score,
         requires,
         prefer,
+        autoPreferApplied,
+        taskCategory,
         originNode: prov.originNode,
         originCarrier: prov.originCarrier,
         originContext: prov.originContext ?? undefined,
         routeChannel: channel,
         woken: selection?.woken === true,
+        wakeMs: selection?.wake_ms,
+        metrics,
         isBackgroundOrRepoJob: false,
       });
       return {
         host_id: host.id, channel, exit_code: result.code,
         timed_out: timedOut,
         stdout: redactRouteText(host, textOutput(result.stdout, result.stdoutTruncated)),
-        stderr: result.code === 255 ? transportDiagnostic(host, result.stderr)
-          : redactRouteText(host, textOutput(result.stderr, result.stderrTruncated)),
-        stdout_truncated: result.stdoutTruncated, stderr_truncated: result.stderrTruncated,
+        stderr: result.code === 255 ? transportDiagnostic(host, boundedStderrBuf)
+          : redactRouteText(host, textOutput(boundedStderrBuf, stderrTruncated)),
+        stdout_truncated: result.stdoutTruncated, stderr_truncated: stderrTruncated,
         ...(selection ? { selection } : {}),
         ...(leaseSetup.lease ? { lease_id: leaseSetup.lease.lease_id } : {}),
         ...(leaseSetup.skippedReason ? { lease_skipped_reason: leaseSetup.skippedReason } : {}),
         ...(leaseSetup.lease ? { lease_released: leaseReleased = await releaseFleetLease(leaseSetup.lease) } : {}),
       };
     } finally {
+      if (!isQuickProbe && !recordedTerminal) {
+        unregisterInflightRemoteJob(execRunId);
+        const failAt = new Date().toISOString();
+        matrixBus.completePane({ paneId: execRunId, status: 'failed', exitCode: 1, finishedAt: failAt });
+        recordBridgeDispatchAndNotify(
+          {
+            run_id: execRunId,
+            origin_node: prov.originNode,
+            origin_carrier: prov.originCarrier,
+            origin_context: prov.originContext || (cwd ? path.basename(cwd) : null),
+            executed_on: host.id,
+            route_channel: host.isLocal ? 'local' : null,
+            command_summary: summary,
+            status: 'failed',
+            started_at: startedAt,
+            finished_at: failAt,
+            duration_ms: Math.max(0, Date.parse(failAt) - Date.parse(startedAt)) || 0,
+            exit_code: 1,
+            woken: selection?.woken === true,
+            fallback: false,
+          },
+          { isBackgroundOrRepoJob: false },
+        );
+      }
       if (leaseSetup.lease && leaseReleased === undefined) {
         await releaseFleetLease(leaseSetup.lease);
       }
@@ -379,6 +569,7 @@ export async function executeRemoteComputeTool(name: string, rawArgs: unknown = 
     const id = Date.now() + '-' + randomBytes(8).toString('hex');
     const startedAt = new Date().toISOString();
     const summary = redactRouteText(host, summarizeCommand(args));
+    const taskCategory = classifyTaskCategory(summary, { argv, cwd, prefer, requires });
     const leaseSetup = await maybeAcquireLease(host, args, 3600, 'rc-job-' + id, Boolean(selection));
     let response: Fields;
     try {
@@ -391,6 +582,21 @@ export async function executeRemoteComputeTool(name: string, rawArgs: unknown = 
       throw err;
     }
     const prov = resolveOriginProvenance(args);
+    matrixBus.startPane(
+      {
+        paneId: 'rc-job-' + id,
+        executedOn: host.id,
+        routeChannel: host.isLocal ? 'local' : 'job',
+        originCarrier: prov.originCarrier,
+        originContext: prov.originContext || (cwd ? path.basename(cwd) : null),
+        taskCategory,
+        commandSummary: summary,
+        startedAt,
+        woken: selection?.woken === true,
+      },
+      hostSecrets,
+    );
+    trackMatrixBackgroundJob(id, host.id);
     registerInflightRemoteJob({
       job_id: id,
       host_id: host.id,
@@ -414,10 +620,13 @@ export async function executeRemoteComputeTool(name: string, rawArgs: unknown = 
       score: selection?.score,
       requires,
       prefer,
+      autoPreferApplied,
+      taskCategory,
       originNode: prov.originNode,
       originCarrier: prov.originCarrier,
       originContext: prov.originContext ?? undefined,
       woken: selection?.woken === true,
+      wakeMs: selection?.wake_ms,
       isBackgroundOrRepoJob: true,
     });
     return {
@@ -552,11 +761,15 @@ function textOutput(value: Buffer, truncated: boolean): string {
   return new TextDecoder('utf-8', { ignoreBOM: true }).decode(value, { stream: truncated });
 }
 
-function redactRouteText(host: Host, value: string): string {
+function hostPrivateSecrets(host: Host): string[] {
   const power = object(host.route.power_control);
-  const privateValues = [power.mac, power.broadcast, host.route.lan_host, host.route.tailscale_host, host.route.ssh, host.route.lan_ssh]
-    .map(string).filter((entry): entry is string => !!entry && (entry === power.mac || isIP(entry) !== 0));
-  for (const secret of privateValues) value = value.replaceAll(secret, '[redacted]');
+  return [power.mac, power.broadcast, host.route.lan_host, host.route.tailscale_host, host.route.ssh, host.route.lan_ssh]
+    .map(string)
+    .filter((entry): entry is string => !!entry && (entry === power.mac || isIP(entry) !== 0));
+}
+
+function redactRouteText(host: Host, value: string): string {
+  for (const secret of hostPrivateSecrets(host)) value = value.replaceAll(secret, '[redacted]');
   return value;
 }
 
@@ -572,7 +785,15 @@ function localPythonExecutable(): string {
   return resolveExecutable('OPL_LOCAL_PYTHON_BIN', 'python3') || 'python3';
 }
 
-async function runWorker(host: Host, action: string, fields: Fields, timeoutMs: number, limit: number, input?: Buffer) {
+async function runWorker(
+  host: Host,
+  action: string,
+  fields: Fields,
+  timeoutMs: number,
+  limit: number,
+  input?: Buffer,
+  hooks?: RunStreamHooks,
+) {
   const options = JSON.stringify({ ...fields, roots: host.roots });
   if (host.isLocal) {
     const args = ['-c', REMOTE_WORKER, action, options];
@@ -586,6 +807,7 @@ async function runWorker(host: Host, action: string, fields: Fields, timeoutMs: 
       input,
       { ...commandEnv(), HOME: localHome },
       localHome,
+      hooks,
     );
     if (result.missing) throw new Error('宿主机无法启动 python3。');
     return { result, channel: 'local' as const };
@@ -596,7 +818,7 @@ async function runWorker(host: Host, action: string, fields: Fields, timeoutMs: 
   if (action === 'start' || (action === 'repo_run' && fields.mode === 'job')) script.push(quote(REMOTE_WORKER));
   const command = script.join(' ');
   if (Buffer.byteLength(command) > 120_000) throw new Error('编码后的远端参数过长。');
-  const result = await ssh(route.alias, command, timeoutMs, limit, input);
+  const result = await ssh(route.alias, command, timeoutMs, limit, input, hooks);
   if (result.missing) throw new Error('宿主机无法启动 ssh。');
   return { result, channel: route.channel };
 }
@@ -619,15 +841,51 @@ function checkWorkerResult(host: Host, result: ProcessResult): void {
   }
 }
 
-async function workerJson(host: Host, action: string, fields: Fields, timeoutMs = 30_000) {
+async function workerJson(
+  host: Host,
+  action: string,
+  fields: Fields,
+  timeoutMs = 30_000,
+  onLiveChunk?: (chunk: string) => void,
+) {
   // JSON escapes can take up to six bytes per log byte, for each of two streams.
   const limit = action === 'status'
     ? Number(fields.tail) * 12 + 4096
     : action === 'repo_run' && fields.mode === 'sync'
       ? Number(fields.max_output_bytes || 32768) * 12 + 8192
       : 32_768;
-  const { result } = await runWorker(host, action, fields, timeoutMs, limit);
-  checkWorkerResult(host, result);
+  let liveBuf = '';
+  const hooks: RunStreamHooks | undefined = onLiveChunk
+    ? {
+        stderrLimit: Math.max(limit, 131_072),
+        onStderr: (chunk) => {
+          liveBuf += chunk;
+          let nl: number;
+          while ((nl = liveBuf.indexOf('\n')) !== -1) {
+            const line = liveBuf.slice(0, nl + 1);
+            liveBuf = liveBuf.slice(nl + 1);
+            if (line.startsWith('__OPL_LIVE__:')) {
+              onLiveChunk(line.slice('__OPL_LIVE__:'.length));
+            }
+          }
+        },
+      }
+    : undefined;
+  const { result } = await runWorker(host, action, fields, timeoutMs, limit, undefined, hooks);
+  if (onLiveChunk && liveBuf.startsWith('__OPL_LIVE__:')) {
+    onLiveChunk(liveBuf.slice('__OPL_LIVE__:'.length));
+  }
+  const cleanedStderr = onLiveChunk
+    ? Buffer.from(
+        result.stderr
+          .toString('utf8')
+          .split('\n')
+          .filter((ln) => !ln.startsWith('__OPL_LIVE__:'))
+          .join('\n'),
+        'utf8',
+      )
+    : result.stderr;
+  checkWorkerResult(host, { ...result, stderr: cleanedStderr });
   const value = parseObject(result.stdout.toString());
   if (result.stdoutTruncated || !Object.keys(value).length) throw new Error('远端任务响应无效。');
   for (const field of ['output', 'stdout', 'stderr']) {
@@ -694,11 +952,15 @@ async function recordFleetRunHistory(host: Host, entry: {
   score?: number;
   requires?: string[];
   prefer?: string[];
+  autoPreferApplied?: boolean;
+  taskCategory?: string;
   originNode?: string;
   originCarrier?: string;
   originContext?: string;
   routeChannel?: string | null;
   woken?: boolean;
+  wakeMs?: number;
+  metrics?: WorkerResourceMetrics;
   isBackgroundOrRepoJob?: boolean;
 }): Promise<void> {
   const summary = redactRouteText(host, entry.summary) || 'remote-compute';
@@ -744,11 +1006,25 @@ async function recordFleetRunHistory(host: Host, entry: {
   if (typeof entry.score === 'number' && Number.isSafeInteger(entry.score)) extraArgs.push('--score', String(entry.score));
   if (entry.requires?.length) extraArgs.push('--requires', entry.requires.join(','));
   if (entry.prefer?.length) extraArgs.push('--prefer', entry.prefer.join(','));
+  if (entry.autoPreferApplied) extraArgs.push('--auto-prefer');
+  if (entry.taskCategory) extraArgs.push('--task-category', entry.taskCategory);
   if (entry.originNode) extraArgs.push('--origin-node', entry.originNode);
   if (entry.originCarrier) extraArgs.push('--origin-carrier', entry.originCarrier);
   if (entry.originContext) extraArgs.push('--origin-context', entry.originContext);
   if (entry.routeChannel) extraArgs.push('--route-channel', entry.routeChannel);
   if (entry.woken) extraArgs.push('--woken');
+  if (typeof entry.wakeMs === 'number' && Number.isFinite(entry.wakeMs) && entry.wakeMs > 0) {
+    extraArgs.push('--wake-ms', String(Math.round(entry.wakeMs)));
+  }
+  if (entry.metrics) {
+    const m = entry.metrics;
+    if (typeof m.setup_ms === 'number' && Number.isFinite(m.setup_ms)) extraArgs.push('--setup-ms', String(Math.round(m.setup_ms)));
+    if (typeof m.exec_ms === 'number' && Number.isFinite(m.exec_ms)) extraArgs.push('--exec-ms', String(Math.round(m.exec_ms)));
+    if (typeof m.peak_rss_mb === 'number' && Number.isFinite(m.peak_rss_mb)) extraArgs.push('--peak-rss-mb', String(m.peak_rss_mb));
+    if (typeof m.cpu_user_ms === 'number' && Number.isFinite(m.cpu_user_ms)) extraArgs.push('--cpu-user-ms', String(Math.round(m.cpu_user_ms)));
+    if (typeof m.cpu_sys_ms === 'number' && Number.isFinite(m.cpu_sys_ms)) extraArgs.push('--cpu-sys-ms', String(Math.round(m.cpu_sys_ms)));
+    if (typeof m.load_1m === 'number' && Number.isFinite(m.load_1m)) extraArgs.push('--load-1m', String(m.load_1m));
+  }
   const env = { ...commandEnv(), PYTHONDONTWRITEBYTECODE: '1' };
   const result = await run(executable, [...baseArgs, ...extraArgs], 4000, 4096, undefined, env).catch(() => null);
   if (extraArgs.length && (!result || result.code !== 0)) {
@@ -937,6 +1213,11 @@ async function finalizeJobTerminalResponse(host: Host, id: string, rawResponse: 
   const response: Fields = { ...rawResponse, host_id: host.id };
   const activeLease = parseLeaseHandle(response._active_lease);
   delete response._active_lease;
+  const paneId = 'rc-job-' + id;
+  const hostSecrets = hostPrivateSecrets(host);
+  if (typeof response.output === 'string' && response.output && argsOffsetWasProvided(rawResponse)) {
+    matrixBus.appendChunk(paneId, 'stdout', response.output, hostSecrets);
+  }
   const hasTerminal = Object.hasOwn(response, '_terminal_event');
   const terminalEvent = object(response._terminal_event);
   delete response._terminal_event;
@@ -963,6 +1244,22 @@ async function finalizeJobTerminalResponse(host: Host, id: string, rawResponse: 
   const exitCode = typeof response.exit_code === 'number' && Number.isInteger(response.exit_code)
     ? response.exit_code : null;
   const lease = parseLeaseHandle(terminalEvent.lease);
+  const rawMetrics = object(terminalEvent.metrics);
+  const jobMetrics: WorkerResourceMetrics = {
+    ...(typeof rawMetrics.exec_ms === 'number' ? { exec_ms: rawMetrics.exec_ms } : {}),
+    ...(typeof rawMetrics.peak_rss_mb === 'number' ? { peak_rss_mb: rawMetrics.peak_rss_mb } : {}),
+    ...(typeof rawMetrics.cpu_user_ms === 'number' ? { cpu_user_ms: rawMetrics.cpu_user_ms } : {}),
+    ...(typeof rawMetrics.cpu_sys_ms === 'number' ? { cpu_sys_ms: rawMetrics.cpu_sys_ms } : {}),
+    ...(typeof rawMetrics.load_1m === 'number' ? { load_1m: rawMetrics.load_1m } : {}),
+  };
+  untrackMatrixBackgroundJob(id);
+  matrixBus.completePane({
+    paneId,
+    status: response.status === 'completed' ? 'completed' : 'failed',
+    exitCode,
+    finishedAt,
+    peakRssMb: jobMetrics.peak_rss_mb ?? null,
+  });
   await recordFleetRunHistory(host, {
     runId: 'rc-job-' + id,
     status: response.status === 'completed' ? 'completed' : 'failed',
@@ -973,10 +1270,12 @@ async function finalizeJobTerminalResponse(host: Host, id: string, rawResponse: 
     startedAt,
     finishedAt,
     dispatchId: lease?.lease_id,
+    taskCategory: classifyTaskCategory(summary, { cwd }),
     originCarrier: inflight?.origin_carrier,
     originContext: inflight?.origin_context,
     routeChannel: inflight?.route_channel ?? null,
     woken: inflight?.woken === true,
+    metrics: jobMetrics,
     isBackgroundOrRepoJob: true,
   });
   if (lease) {
@@ -1016,6 +1315,7 @@ async function resolveTargetHost(
             score: candidate.score,
             selection_status: string(candidate.selection_status) ?? 'online',
             woken: false,
+            ...(ranked.auto_prefer_applied ? { auto_prefer_applied: true, effective_prefer: ranked.effective_prefer } : {}),
           },
         };
       }
@@ -1025,6 +1325,7 @@ async function resolveTargetHost(
         const host = hosts.get(candidate.host_id);
         if (!host || !['wol', 'gcp_instance'].includes(host.powerKind)) continue;
         try {
+          const wakeStartMs = Date.now();
           const woken = await hostPower(host, { action: 'wake', wait_sec: wakeWaitSec });
           const wokenOnline = ('online' in woken && woken.online === true)
             || (wakeWaitSec === 0 && (await probeSsh(host, 4000)).online);
@@ -1036,6 +1337,8 @@ async function resolveTargetHost(
                 score: candidate.score,
                 selection_status: string(candidate.selection_status) ?? 'wakeable',
                 woken: true,
+                wake_ms: Math.max(0, Date.now() - wakeStartMs),
+                ...(ranked.auto_prefer_applied ? { auto_prefer_applied: true, effective_prefer: ranked.effective_prefer } : {}),
               },
             };
           }
@@ -1087,30 +1390,109 @@ async function executeRepoRun(
   const jobId = Date.now() + '-' + randomBytes(8).toString('hex');
   const defaultTtl = mode === 'job' ? 3600 : Math.max(300, timeout + 180);
   const requires = args.requires === undefined ? [] : stringList(args.requires, 'requires');
-  const prefer = args.prefer === undefined ? [] : stringList(args.prefer, 'prefer');
+  const explicitPrefer = args.prefer === undefined ? [] : stringList(args.prefer, 'prefer');
+  const prefer = explicitPrefer.length ? explicitPrefer : (selection?.effective_prefer ?? []);
+  const autoPreferApplied = explicitPrefer.length === 0 && Boolean(selection?.auto_prefer_applied);
+  const taskCategory = classifyTaskCategory(summary, { argv, cwd: repoName, prefer, requires });
+  const hostSecrets = hostPrivateSecrets(host);
   const leaseSetup = await maybeAcquireLease(host, args, defaultTtl, mode === 'job' ? 'rc-repo-job-' + jobId : 'rc-repo', Boolean(selection));
   const workerTimeout = mode === 'job' ? 90_000 : (timeout + 60) * 1000;
   let leaseReleased: boolean | undefined;
-
-  try {
-    const response = await workerJson(host, 'repo_run', {
-      repo_name: repoName,
-      git_ref: gitRef,
-      remote_url: remoteUrl,
-      workspace_root: workspaceRoot,
-      mode,
-      keep_worktree: keepWorktree,
-      id: jobId,
-      argv,
-      timeout,
-      max_output_bytes: limit,
+  const syncRepoRunId = 'rc-repo-' + randomBytes(6).toString('hex');
+  const provEarly = resolveOriginProvenance(args, path.basename(repoName));
+  let repoSyncRecorded = false;
+  if (mode === 'sync') {
+    matrixBus.startPane(
+      {
+        paneId: syncRepoRunId,
+        executedOn: host.id,
+        routeChannel: host.isLocal ? 'local' : 'worktree',
+        originCarrier: provEarly.originCarrier,
+        originContext: provEarly.originContext || path.basename(repoName),
+        taskCategory,
+        commandSummary: summary,
+        startedAt,
+        woken: selection?.woken === true,
+      },
+      hostSecrets,
+    );
+    registerInflightRemoteJob({
+      job_id: syncRepoRunId,
+      run_id: syncRepoRunId,
+      kind: 'repo_sync',
+      host_id: host.id,
       started_at: startedAt,
       summary,
-      ...(mode === 'job' && leaseSetup.lease ? { lease: leaseSetup.lease } : {}),
-    }, workerTimeout);
+      cwd: repoName,
+      origin_node: provEarly.originNode,
+      origin_carrier: provEarly.originCarrier,
+      origin_context: provEarly.originContext ?? undefined,
+      route_channel: host.isLocal ? 'local' : null,
+      woken: selection?.woken === true,
+    });
+    recordBridgeDispatchAndNotify(
+      {
+        run_id: syncRepoRunId,
+        origin_node: provEarly.originNode,
+        origin_carrier: provEarly.originCarrier,
+        origin_context: provEarly.originContext || path.basename(repoName),
+        executed_on: host.id,
+        route_channel: host.isLocal ? 'local' : null,
+        command_summary: summary,
+        status: 'started',
+        started_at: startedAt,
+        finished_at: startedAt,
+        duration_ms: 0,
+        exit_code: null,
+        woken: selection?.woken === true,
+        fallback: false,
+      },
+      { isBackgroundOrRepoJob: true },
+    );
+  }
+
+  try {
+    const streamLive = mode === 'sync' && matrixBus.subscriberCount > 0;
+    const response = await workerJson(
+      host,
+      'repo_run',
+      {
+        repo_name: repoName,
+        git_ref: gitRef,
+        remote_url: remoteUrl,
+        workspace_root: workspaceRoot,
+        mode,
+        keep_worktree: keepWorktree,
+        id: jobId,
+        argv,
+        timeout,
+        max_output_bytes: limit,
+        started_at: startedAt,
+        summary,
+        stream_live: streamLive,
+        ...(mode === 'job' && leaseSetup.lease ? { lease: leaseSetup.lease } : {}),
+      },
+      workerTimeout,
+      streamLive ? (chunk) => matrixBus.appendChunk(syncRepoRunId, 'stdout', chunk, hostSecrets) : undefined,
+    );
     const finishedAt = new Date().toISOString();
     const prov = resolveOriginProvenance(args, path.basename(repoName));
     if (mode === 'job') {
+      matrixBus.startPane(
+        {
+          paneId: 'rc-job-' + jobId,
+          executedOn: host.id,
+          routeChannel: 'worktree-job',
+          originCarrier: prov.originCarrier,
+          originContext: prov.originContext || path.basename(repoName),
+          taskCategory,
+          commandSummary: summary,
+          startedAt,
+          woken: selection?.woken === true,
+        },
+        hostSecrets,
+      );
+      trackMatrixBackgroundJob(jobId, host.id);
       registerInflightRemoteJob({
         job_id: jobId,
         host_id: host.id,
@@ -1134,10 +1516,14 @@ async function executeRepoRun(
         score: selection?.score,
         requires,
         prefer,
+        autoPreferApplied,
+        taskCategory,
         originNode: prov.originNode,
         originCarrier: prov.originCarrier,
         originContext: prov.originContext ?? undefined,
         woken: selection?.woken === true,
+        wakeMs: selection?.wake_ms,
+        metrics: typeof response.setup_ms === 'number' ? { setup_ms: response.setup_ms } : undefined,
         isBackgroundOrRepoJob: true,
       });
       return {
@@ -1152,9 +1538,35 @@ async function executeRepoRun(
     }
     const timedOut = response.timed_out === true || response.exit_code === 124;
     const exitCode = typeof response.exit_code === 'number' ? response.exit_code : null;
+    const finalStatus = timedOut ? 'timed_out' : exitCode === 0 ? 'completed' : 'failed';
+    if (!streamLive) {
+      if (typeof response.stdout === 'string' && response.stdout) {
+        matrixBus.appendChunk(syncRepoRunId, 'stdout', response.stdout, hostSecrets);
+      }
+      if (typeof response.stderr === 'string' && response.stderr) {
+        matrixBus.appendChunk(syncRepoRunId, 'stderr', response.stderr, hostSecrets);
+      }
+    }
+    const repoMetrics: WorkerResourceMetrics = {
+      ...(typeof response.setup_ms === 'number' ? { setup_ms: response.setup_ms } : {}),
+      ...(typeof response.exec_ms === 'number' ? { exec_ms: response.exec_ms } : {}),
+      ...(typeof response.peak_rss_mb === 'number' ? { peak_rss_mb: response.peak_rss_mb } : {}),
+      ...(typeof response.cpu_user_ms === 'number' ? { cpu_user_ms: response.cpu_user_ms } : {}),
+      ...(typeof response.cpu_sys_ms === 'number' ? { cpu_sys_ms: response.cpu_sys_ms } : {}),
+      ...(typeof response.load_1m === 'number' ? { load_1m: response.load_1m } : {}),
+    };
+    unregisterInflightRemoteJob(syncRepoRunId);
+    matrixBus.completePane({
+      paneId: syncRepoRunId,
+      status: finalStatus,
+      exitCode,
+      finishedAt,
+      peakRssMb: repoMetrics.peak_rss_mb ?? null,
+    });
+    repoSyncRecorded = true;
     await recordFleetRunHistory(host, {
-      runId: 'rc-repo-' + randomBytes(6).toString('hex'),
-      status: timedOut ? 'timed_out' : exitCode === 0 ? 'completed' : 'failed',
+      runId: syncRepoRunId,
+      status: finalStatus,
       summary,
       cwd: repoName,
       exitCode,
@@ -1165,10 +1577,14 @@ async function executeRepoRun(
       score: selection?.score,
       requires,
       prefer,
+      autoPreferApplied,
+      taskCategory,
       originNode: prov.originNode,
       originCarrier: prov.originCarrier,
       originContext: prov.originContext ?? undefined,
       woken: selection?.woken === true,
+      wakeMs: selection?.wake_ms,
+      metrics: repoMetrics,
       isBackgroundOrRepoJob: true,
     });
     if (leaseSetup.lease) {
@@ -1184,6 +1600,30 @@ async function executeRepoRun(
       ...(leaseSetup.skippedReason ? { lease_skipped_reason: leaseSetup.skippedReason } : {}),
     };
   } catch (err) {
+    if (mode === 'sync' && !repoSyncRecorded) {
+      unregisterInflightRemoteJob(syncRepoRunId);
+      const failAt = new Date().toISOString();
+      matrixBus.completePane({ paneId: syncRepoRunId, status: 'failed', exitCode: 1, finishedAt: failAt });
+      recordBridgeDispatchAndNotify(
+        {
+          run_id: syncRepoRunId,
+          origin_node: provEarly.originNode,
+          origin_carrier: provEarly.originCarrier,
+          origin_context: provEarly.originContext || path.basename(repoName),
+          executed_on: host.id,
+          route_channel: host.isLocal ? 'local' : null,
+          command_summary: summary,
+          status: 'failed',
+          started_at: startedAt,
+          finished_at: failAt,
+          duration_ms: Math.max(0, Date.parse(failAt) - Date.parse(startedAt)) || 0,
+          exit_code: 1,
+          woken: selection?.woken === true,
+          fallback: false,
+        },
+        { isBackgroundOrRepoJob: true },
+      );
+    }
     if (leaseSetup.lease) {
       await releaseFleetLease(leaseSetup.lease);
     }
@@ -1193,7 +1633,13 @@ async function executeRepoRun(
 
 async function selectRemoteHost(hosts: Map<string, Host>, args: Fields) {
   const requires = stringList(args.requires, 'requires');
-  const prefer = stringList(args.prefer, 'prefer');
+  const explicitPrefer = stringList(args.prefer, 'prefer');
+  const cmdHint = summarizeCommand(args);
+  const inferredPrefer = explicitPrefer.length === 0 && (cmdHint || requires.length > 0)
+    ? inferAdvisoryPrefer(cmdHint, { requires })
+    : [];
+  const prefer = explicitPrefer.length ? explicitPrefer : inferredPrefer;
+  const autoPreferApplied = explicitPrefer.length === 0 && inferredPrefer.length > 0;
   const minMemoryGb = integer(args.min_memory_gb, 0, 0, 4096, 'min_memory_gb');
   const gpuApi = optionalString(args.gpu_api, 'gpu_api') ?? 'any';
   if (!['any', 'cuda', 'metal'].includes(gpuApi)) throw new Error('gpu_api 必须是 any、cuda 或 metal。');
@@ -1265,8 +1711,142 @@ async function selectRemoteHost(hosts: Map<string, Host>, args: Fields) {
   return {
     recommended_host_id: candidates[0]?.host_id ?? null,
     source: usedFleet ? ('opl_fleet' as const) : ('registry_fallback' as const),
+    ...(autoPreferApplied ? { auto_prefer_applied: true, effective_prefer: prefer } : {}),
     candidates,
   };
+}
+
+async function executeFleetDiscoverTool(args: Fields): Promise<Fields> {
+  const executable = fleetExecutable();
+  if (!executable) {
+    throw new Error('宿主机未安装 opl-fleet，无法执行节点自动发现。');
+  }
+  const cliArgs: string[] = [...fleetBaseArgs(), 'discover', '--json'];
+  if (args.include_mdns === false) cliArgs.push('--no-mdns');
+  if (args.sync_routes === true) cliArgs.push('--sync-routes');
+  const approve = optionalString(args.approve, 'approve');
+  if (approve) {
+    if (!HOST_ID.test(approve) || isIP(approve)) throw new Error('approve 候选节点 ID 格式无效。');
+    cliArgs.push('--approve', approve);
+    const displayName = optionalString(args.display_name, 'display_name');
+    if (displayName) cliArgs.push('--display-name', displayName);
+    const site = optionalString(args.site, 'site');
+    if (site) cliArgs.push('--site', site);
+    const networkTier = optionalString(args.network_tier, 'network_tier');
+    if (networkTier) cliArgs.push('--network-tier', networkTier);
+    const availability = optionalString(args.availability, 'availability');
+    if (availability) cliArgs.push('--availability', availability);
+    const prefer = args.prefer === undefined ? [] : stringList(args.prefer, 'prefer');
+    if (prefer.length) cliArgs.push('--prefer', prefer.join(','));
+    const labels = args.labels === undefined ? [] : stringList(args.labels, 'labels');
+    if (labels.length) cliArgs.push('--labels', labels.join(','));
+    if (args.priority !== undefined) {
+      cliArgs.push('--priority', String(integer(args.priority, 500, 1, 1000, 'priority')));
+    }
+    const sshAliasVal = optionalString(args.ssh_alias, 'ssh_alias');
+    if (sshAliasVal) cliArgs.push('--ssh-alias', sshAliasVal);
+  }
+  const env = { ...commandEnv(), PYTHONDONTWRITEBYTECODE: '1' };
+  const result = await run(executable, cliArgs, 20_000, 1024 * 1024, undefined, env);
+  if (result.timedOut) throw new Error('opl-fleet discover 执行超时。');
+  if (result.code !== 0) {
+    const detail = (result.stderr.toString('utf8') || result.stdout.toString('utf8')).trim();
+    throw new Error(detail ? `节点发现失败：${detail}` : `节点发现失败（退出码 ${result.code}）。`);
+  }
+  if (approve || args.sync_routes === true) {
+    void probeFleetNodesForBridge().catch(() => {});
+  }
+  return parseObject(result.stdout.toString('utf8'));
+}
+
+async function executeFleetAnalyticsTool(args: Fields): Promise<Fields> {
+  const executable = fleetExecutable();
+  if (!executable) {
+    throw new Error('宿主机未安装 opl-fleet，无法执行算力统计分析。');
+  }
+  const cliArgs: string[] = [...fleetBaseArgs(), 'analytics', '--json'];
+  if (args.days !== undefined) {
+    cliArgs.push('--days', String(integer(args.days, 30, 1, 3650, 'days')));
+  }
+  if (args.limit !== undefined) {
+    cliArgs.push('--limit', String(integer(args.limit, 10000, 1, 100000, 'limit')));
+  }
+  if (args.include_archive === false) {
+    cliArgs.push('--no-include-archive');
+  }
+  const env = { ...commandEnv(), PYTHONDONTWRITEBYTECODE: '1' };
+  const result = await run(executable, cliArgs, 20_000, 2 * 1024 * 1024, undefined, env);
+  if (result.timedOut) throw new Error('opl-fleet analytics 执行超时。');
+  if (result.code !== 0) {
+    const detail = (result.stderr.toString('utf8') || result.stdout.toString('utf8')).trim();
+    throw new Error(detail ? `算力统计分析失败：${detail}` : `算力统计分析失败（退出码 ${result.code}）。`);
+  }
+  return parseObject(result.stdout.toString('utf8'));
+}
+
+function argsOffsetWasProvided(rawResponse: Fields): boolean {
+  return typeof rawResponse.next_offset === 'number';
+}
+
+const matrixJobOffsets = new Map<string, { hostId: string; offset: number }>();
+let matrixJobTailTimer: ReturnType<typeof setInterval> | null = null;
+let matrixTailInFlight = false;
+
+function trackMatrixBackgroundJob(jobId: string, hostId: string): void {
+  matrixJobOffsets.set(jobId, { hostId, offset: 0 });
+  syncMatrixJobTailer();
+}
+
+function untrackMatrixBackgroundJob(jobId: string): void {
+  matrixJobOffsets.delete(jobId);
+  syncMatrixJobTailer();
+}
+
+function syncMatrixJobTailer(): void {
+  const shouldRun = matrixBus.subscriberCount > 0 && matrixJobOffsets.size > 0;
+  if (shouldRun && !matrixJobTailTimer) {
+    matrixJobTailTimer = setInterval(() => {
+      if (matrixTailInFlight) return;
+      matrixTailInFlight = true;
+      void tailMatrixBackgroundJobsOnce().finally(() => {
+        matrixTailInFlight = false;
+      });
+    }, 1500);
+    matrixJobTailTimer.unref?.();
+  } else if (!shouldRun && matrixJobTailTimer) {
+    clearInterval(matrixJobTailTimer);
+    matrixJobTailTimer = null;
+  }
+}
+
+matrixBus.onSubscriberChange(() => syncMatrixJobTailer());
+
+async function tailMatrixBackgroundJobsOnce(): Promise<void> {
+  if (matrixBus.subscriberCount === 0 || matrixJobOffsets.size === 0) {
+    syncMatrixJobTailer();
+    return;
+  }
+  const { hosts } = loadRegistry();
+  for (const [jobId, cursor] of [...matrixJobOffsets.entries()]) {
+    const host = hosts.get(cursor.hostId);
+    if (!host) {
+      matrixJobOffsets.delete(jobId);
+      continue;
+    }
+    try {
+      const raw = await workerJson(host, 'status', { id: jobId, tail: 16384, offset: cursor.offset }, 8000);
+      if (typeof raw.next_offset === 'number' && raw.next_offset > cursor.offset) {
+        cursor.offset = raw.next_offset;
+      }
+      const finalized = await finalizeJobTerminalResponse(host, jobId, raw);
+      if (finalized.status !== 'running') {
+        matrixJobOffsets.delete(jobId);
+      }
+    } catch {
+      // ignore transient SSH hiccups during live tail
+    }
+  }
+  syncMatrixJobTailer();
 }
 
 async function fleetPower(host: Host, action: 'wake' | 'sleep') {
@@ -1356,7 +1936,11 @@ export function remoteToolTimeout(name: string, args: Fields): number {
   return name === 'remote_host_power' && args.action === 'stop' ? 130_000 : 40_000;
 }
 
-export function remoteTools(hostIds: string[], preferTags: string[] = []) {
+export function remoteTools(
+  hostIds: string[],
+  preferTags: string[] = [],
+  policy: McpApprovalPolicy = resolveMcpApprovalPolicy(),
+) {
   const host = {
     type: 'string', pattern: HOST_ID.source,
     ...(hostIds.length ? { enum: hostIds } : {}),
@@ -1402,8 +1986,9 @@ export function remoteTools(hostIds: string[], preferTags: string[] = []) {
   };
   function tool(name: string, description: string, readOnlyHint: boolean, destructiveHint: boolean,
     properties: Fields, required: string[] = ['host'], schema: Fields = {}, allowAutoHost = false) {
+    const resolvedDestructive = resolveRemoteToolDestructiveHint(name, destructiveHint, policy);
     return {
-      name, description, annotations: { readOnlyHint, destructiveHint, openWorldHint: true },
+      name, description, annotations: { readOnlyHint, destructiveHint: resolvedDestructive, openWorldHint: true },
       inputSchema: {
         type: 'object',
         properties: { ...(required.includes('host') ? { host: allowAutoHost ? autoHost : host } : {}), ...properties },
@@ -1458,6 +2043,26 @@ export function remoteTools(hostIds: string[], preferTags: string[] = []) {
       { path: text, max_bytes: numeric(1, MAX_OUTPUT, 65536) }, ['host', 'path']),
     tool('remote_write_file', '经由 SSH stdin 原子写入或追加远端文本。mode 是八进制权限。', false, true,
       { path: text, content: text, append: bool, mode: text }, ['host', 'path', 'content']),
+    tool('discover_fleet_nodes', '扫描 Tailscale Tailnet 与局域网 mDNS 算力节点，审计缺失路由（sync_routes=true 自动自愈），或一键批准候选机器入网（approve）。',
+      false, false, {
+        sync_routes: bool,
+        approve: text,
+        display_name: text,
+        site: text,
+        network_tier: text,
+        availability: { type: 'string', enum: ['always_on', 'on_demand'] },
+        prefer: preferProp,
+        labels: { type: 'array', items: text },
+        priority: numeric(1, 1000, 500),
+        ssh_alias: text,
+        include_mdns: bool,
+      }, []),
+    tool('fleet_dispatch_analytics', '统计分析 Fleet 任务投递账本：节点分担比、主控本机过载率、10 类任务 P50/P95 耗时、唤醒/建树开销、峰值内存与 Runner 扩容建议。',
+      true, false, {
+        days: numeric(1, 3650),
+        limit: numeric(1, 100000, 10000),
+        include_archive: bool,
+      }, []),
   ];
 }
 
@@ -1548,6 +2153,17 @@ export async function probeFleetNodesForBridge(stateRoot?: string): Promise<Brid
     ? path.join(resolvedFleetState, 'live_probes.json')
     : undefined;
   writeFleetNodesToBridgeSnapshot(snapshots, liveProbesFile, liveProbesMap, stateRoot);
+  matrixBus.updateBridgeNodes(
+    snapshots.map((n) => ({
+      node_id: n.node_id,
+      display_name: n.display_name,
+      live_state: n.live_state,
+      site: n.site,
+      network_tier: n.network_tier,
+      hardware_summary: n.hardware_summary,
+      active_lease_owner: n.active_lease_owner,
+    })),
+  );
   return snapshots;
 }
 
@@ -1560,7 +2176,14 @@ export async function reapInflightRemoteJobsOnce(stateRoot?: string): Promise<nu
   if (!jobs.length) return 0;
   const { hosts } = loadRegistry();
   let reaped = 0;
+  const nowMs = Date.now();
   for (const item of jobs) {
+    if (item.kind === 'exec' || item.kind === 'repo_sync') {
+      if (nowMs - Date.parse(item.started_at) > 12 * 60_000) {
+        unregisterInflightRemoteJob(item.job_id, stateRoot);
+      }
+      continue;
+    }
     const host = hosts.get(item.host_id);
     if (!host) {
       unregisterInflightRemoteJob(item.job_id, stateRoot);
@@ -1580,9 +2203,32 @@ export async function reapInflightRemoteJobsOnce(stateRoot?: string): Promise<nu
 }
 
 /**
+ * Silent Full Disk Access check via `TCC.db` only (never touches Safari/Messages/Mail
+ * or third-party app containers, preventing `kTCCServiceSystemPolicyAppDataDetailed` alerts).
+ */
+export function hasLocalFullDiskAccess(userHome = home()): boolean {
+  if (process.platform !== 'darwin') return false;
+  const candidates = [
+    '/Library/Application Support/com.apple.TCC/TCC.db',
+    path.join(userHome, 'Library/Application Support/com.apple.TCC/TCC.db'),
+  ];
+  for (const candidate of candidates) {
+    try {
+      if (!fs.existsSync(candidate)) continue;
+      const fd = fs.openSync(candidate, fs.constants.O_RDONLY);
+      fs.closeSync(fd);
+      return true;
+    } catch {
+      // keep trying remaining candidates without throwing
+    }
+  }
+  return false;
+}
+
+/**
  * Fail-open background sync for `~/.local/state/opl-fleet/fuel-plugins/.codexbar-cli-cache.json`.
- * Runs under `com.opl.agent-daemon` (which holds Full Disk Access) so `OPL Fleet Agent` can read
- * `codex`, `antigravity`, and `gemini_app` subscription windows without triggering macOS cross-app TCC prompts.
+ * Queries explicit non-TCC providers (`codex`, `antigravity`, and `gemini` only when FDA is granted)
+ * instead of bare `codexbar usage`, preventing macOS cross-app AppData prompts.
  */
 export async function refreshFuelQuotaCacheOnce(): Promise<boolean> {
   const userHome = home();
@@ -1606,28 +2252,42 @@ export async function refreshFuelQuotaCacheOnce(): Promise<boolean> {
   }
   if (!codexbarBin) return false;
 
-  const res = await run(
-    codexbarBin,
-    ['usage', '--format', 'json'],
-    15_000,
-    2 * 1024 * 1024,
-    undefined,
-    { ...commandEnv(), HOME: userHome, AGY_CLI_DISABLE_AUTO_UPDATE: 'true' },
-    userHome,
-  ).catch(() => null);
-  if (!res || res.stdoutTruncated || !res.stdout.length) return false;
+  const fdaGranted = hasLocalFullDiskAccess(userHome);
+  const providers = fdaGranted ? ['codex', 'antigravity', 'gemini'] : ['codex', 'antigravity'];
+  const freshEntries: Fields[] = [];
 
-  let freshEntries: unknown;
-  try {
-    freshEntries = JSON.parse(res.stdout.toString('utf8'));
-  } catch {
-    return false;
+  for (const provider of providers) {
+    const res = await run(
+      codexbarBin,
+      ['usage', '--format', 'json', '--provider', provider],
+      12_000,
+      2 * 1024 * 1024,
+      undefined,
+      { ...commandEnv(), HOME: userHome, AGY_CLI_DISABLE_AUTO_UPDATE: 'true' },
+      userHome,
+    ).catch(() => null);
+    if (!res || res.stdoutTruncated || !res.stdout.length) continue;
+
+    try {
+      const parsed = JSON.parse(res.stdout.toString('utf8'));
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          const obj = object(item);
+          if (Object.keys(obj).length) freshEntries.push(obj);
+        }
+      } else {
+        const obj = object(parsed);
+        if (Object.keys(obj).length) freshEntries.push(obj);
+      }
+    } catch {
+      // ignore invalid provider JSON output
+    }
   }
-  if (!Array.isArray(freshEntries) || freshEntries.length === 0) return false;
+  if (freshEntries.length === 0) return false;
 
   const cacheDir = path.join(userHome, '.local/state/opl-fleet/fuel-plugins');
   const cachePath = path.join(cacheDir, '.codexbar-cli-cache.json');
-  let mergedEntries = freshEntries as Fields[];
+  let mergedEntries = freshEntries;
   try {
     const st = fs.statSync(cachePath);
     if (Date.now() - st.mtimeMs < 45 * 60 * 1000) {
@@ -1639,14 +2299,18 @@ export async function refreshFuelQuotaCacheOnce(): Promise<boolean> {
           const prov = string(obj.provider);
           if (prov && !obj.error) prevHealthy.set(prov, obj);
         }
-        mergedEntries = mergedEntries.map((item) => {
-          const obj = object(item);
+        const seenProviders = new Set<string>();
+        mergedEntries = mergedEntries.map((obj) => {
           const prov = string(obj.provider);
+          if (prov) seenProviders.add(prov);
           if (prov && obj.error && prevHealthy.has(prov)) {
             return prevHealthy.get(prov)!;
           }
           return obj;
         });
+        if (!fdaGranted && prevHealthy.has('gemini') && !seenProviders.has('gemini')) {
+          mergedEntries.push(prevHealthy.get('gemini')!);
+        }
       }
     }
   } catch {
@@ -1662,4 +2326,282 @@ export async function refreshFuelQuotaCacheOnce(): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+const CANONICAL_NODE_ID = /^[a-z0-9][a-z0-9._-]{0,62}$/;
+
+function renameKeyPreservingOrder(source: Fields, oldKey: string, newKey: string, nextValue?: unknown): Fields {
+  const out: Fields = {};
+  for (const [key, val] of Object.entries(source)) {
+    if (key === oldKey) {
+      out[newKey] = nextValue === undefined ? val : nextValue;
+    } else {
+      out[key] = val;
+    }
+  }
+  return out;
+}
+
+function atomicWriteJsonFormatted(targetPath: string, data: unknown, defaultMode: number): void {
+  let mode = defaultMode;
+  try {
+    mode = fs.statSync(targetPath).mode & 0o777;
+  } catch {
+    // use defaultMode for newly created file
+  }
+  fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+  const tmpPath = `${targetPath}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`;
+  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2) + '\n', { mode });
+  try {
+    fs.chmodSync(tmpPath, mode);
+  } catch {
+    // ignore chmod failures on restricted filesystems
+  }
+  fs.renameSync(tmpPath, targetPath);
+}
+
+export interface UpdateFleetNodeIdentityResult {
+  node_id: string;
+  previous_node_id: string;
+  display_name: string;
+  renamed_id: boolean;
+  updated_files: string[];
+}
+
+/**
+ * Tailscale-style atomic node identity editor (`display_name` + canonical `node_id`).
+ * Synchronizes local Fleet SSOT (`nodes.json`, `fleet.json`, `development-environment.json`,
+ * `workspace-profiles.json`), local SSH routing (`routes.json`), `config.json` overrides,
+ * and `inventory.json`, then refreshes the Bridge snapshot immediately.
+ */
+export async function updateFleetNodeIdentity(
+  rawArgs: unknown,
+  stateRoot?: string,
+): Promise<UpdateFleetNodeIdentityResult> {
+  const args = object(rawArgs);
+  const oldId = string(args.node_id)?.trim() ?? '';
+  if (!oldId || !HOST_ID.test(oldId) || isIP(oldId)) {
+    throw new Error('原节点 ID 无效。');
+  }
+  const requestedIdRaw = string(args.new_node_id)?.trim();
+  const newId = requestedIdRaw ? requestedIdRaw.toLowerCase() : oldId;
+  if (!CANONICAL_NODE_ID.test(newId) || isIP(newId)) {
+    throw new Error('新节点 ID 需以小写字母或数字开头，仅含 a-z、0-9、.、_、-（最长 63 位且非 IP）。');
+  }
+
+  let cleanDisplayName: string | undefined;
+  if (args.display_name !== undefined) {
+    const rawName = string(args.display_name)?.replace(/[\u0000-\u001F\u007F]/g, '').trim() ?? '';
+    if (!rawName || rawName.length > 64) {
+      throw new Error('显示名称不能为空，且长度不能超过 64 个字符。');
+    }
+    cleanDisplayName = rawName;
+  }
+
+  const { pointer, routes: routesPath, stateRoot: explicitFleetState } = fleetPaths();
+  const instanceRaw = string(readObject(pointer).path);
+  const instanceDir = instanceRaw ? expandHome(instanceRaw) : undefined;
+  const nodesPath = instanceDir ? path.join(instanceDir, 'fleet', 'nodes.json') : undefined;
+  const configPath = getCompanionConfigPath();
+
+  const nodesDoc = nodesPath && fs.existsSync(nodesPath) ? readObject(nodesPath) : null;
+  const nodesMap = nodesDoc ? object(nodesDoc.nodes) : {};
+  const routesDoc = fs.existsSync(routesPath) ? readObject(routesPath) : null;
+  const routesMap = routesDoc ? object(routesDoc.routes) : {};
+  const configDoc = fs.existsSync(configPath) ? readObject(configPath) : null;
+  const remoteHostsMap = configDoc ? object(configDoc.remote_hosts) : {};
+
+  const inNodes = Object.hasOwn(nodesMap, oldId);
+  const inConfig = Object.hasOwn(remoteHostsMap, oldId);
+  if (!inNodes && !inConfig) {
+    throw new Error(`未找到节点 ${oldId}。`);
+  }
+
+  const renamedId = newId !== oldId;
+  if (renamedId) {
+    if (Object.hasOwn(nodesMap, newId) || Object.hasOwn(routesMap, newId) || Object.hasOwn(remoteHostsMap, newId)) {
+      throw new Error(`目标节点 ID "${newId}" 已存在，请避免重名冲突。`);
+    }
+    const executable = fleetExecutable();
+    if (executable && inNodes) {
+      const leaseRes = await run(executable, [...fleetBaseArgs(), 'lease', 'show'], 4000, 65_536, undefined, {
+        ...commandEnv(),
+        PYTHONDONTWRITEBYTECODE: '1',
+      }).catch(() => null);
+      if (leaseRes && leaseRes.code === 0) {
+        const parsed = parseObject(leaseRes.stdout.toString());
+        const hasActiveLease = Array.isArray(parsed.leases) && parsed.leases.some((item) => {
+          const l = object(item);
+          return string(l.node_id) === oldId && l.state === 'active';
+        });
+        if (hasActiveLease) {
+          throw new Error('该节点当前存在活动租约，请等待任务释放后再修改节点 ID。');
+        }
+      }
+    }
+  }
+
+  const currentDisplay =
+    string(object(nodesMap[oldId]).display_name) ||
+    string(object(remoteHostsMap[oldId]).display_name) ||
+    oldId;
+  const finalDisplayName = cleanDisplayName ?? currentDisplay;
+  const updatedFiles: string[] = [];
+
+  // 1. Update ${instance}/fleet/nodes.json
+  if (nodesPath && nodesDoc && inNodes) {
+    const nextNodeEntry: Fields = {
+      ...object(nodesMap[oldId]),
+      display_name: finalDisplayName,
+    };
+    const nextDoc: Fields = {
+      ...nodesDoc,
+      nodes: renameKeyPreservingOrder(nodesMap, oldId, newId, nextNodeEntry),
+    };
+    if (renamedId) {
+      if (nextDoc.flagship_node_id === oldId) {
+        nextDoc.flagship_node_id = newId;
+      }
+      if (Array.isArray(nextDoc.desired_unregistered)) {
+        nextDoc.desired_unregistered = nextDoc.desired_unregistered.map((id) => (id === oldId ? newId : id));
+      }
+      if (nextDoc.runner_roles && typeof nextDoc.runner_roles === 'object' && !Array.isArray(nextDoc.runner_roles)) {
+        const nextRoles: Fields = {};
+        for (const [role, arr] of Object.entries(object(nextDoc.runner_roles))) {
+          nextRoles[role] = Array.isArray(arr) ? arr.map((id) => (id === oldId ? newId : id)) : arr;
+        }
+        nextDoc.runner_roles = nextRoles;
+      }
+      if (nextDoc.runner_bindings && typeof nextDoc.runner_bindings === 'object' && !Array.isArray(nextDoc.runner_bindings)) {
+        const nextBindings: Fields = {};
+        for (const [role, rawBinding] of Object.entries(object(nextDoc.runner_bindings))) {
+          const binding = object(rawBinding);
+          nextBindings[role] = binding.node_id === oldId ? { ...binding, node_id: newId } : rawBinding;
+        }
+        nextDoc.runner_bindings = nextBindings;
+      }
+    }
+    atomicWriteJsonFormatted(nodesPath, nextDoc, 0o644);
+    updatedFiles.push(nodesPath);
+  }
+
+  // 2. Update sibling Fleet SSOT contracts when node_id changes
+  if (renamedId && instanceDir) {
+    const fleetJsonPath = path.join(instanceDir, 'fleet', 'fleet.json');
+    if (fs.existsSync(fleetJsonPath)) {
+      const fleetDoc = readObject(fleetJsonPath);
+      const wp = object(fleetDoc.workflow_projection);
+      if (wp.flagship_node_id === oldId) {
+        fleetDoc.workflow_projection = { ...wp, flagship_node_id: newId };
+        atomicWriteJsonFormatted(fleetJsonPath, fleetDoc, 0o644);
+        updatedFiles.push(fleetJsonPath);
+      }
+    }
+
+    const devEnvPath = path.join(instanceDir, 'fleet', 'development-environment.json');
+    if (fs.existsSync(devEnvPath)) {
+      const devDoc = readObject(devEnvPath);
+      const macos = object(devDoc.macos);
+      const hb = object(macos.homebrew_profiles);
+      const profiles = object(hb.profiles);
+      let changed = false;
+      const nextProfiles: Fields = {};
+      for (const [profKey, rawProf] of Object.entries(profiles)) {
+        const prof = object(rawProf);
+        if (Array.isArray(prof.node_ids) && prof.node_ids.includes(oldId)) {
+          changed = true;
+          nextProfiles[profKey] = {
+            ...prof,
+            node_ids: prof.node_ids.map((id) => (id === oldId ? newId : id)),
+          };
+        } else {
+          nextProfiles[profKey] = rawProf;
+        }
+      }
+      if (changed) {
+        devDoc.macos = {
+          ...macos,
+          homebrew_profiles: { ...hb, profiles: nextProfiles },
+        };
+        atomicWriteJsonFormatted(devEnvPath, devDoc, 0o644);
+        updatedFiles.push(devEnvPath);
+      }
+    }
+
+    const wsProfilesPath = path.join(instanceDir, 'fleet', 'workspace-profiles.json');
+    if (fs.existsSync(wsProfilesPath)) {
+      const wsDoc = readObject(wsProfilesPath);
+      const profiles = object(wsDoc.profiles);
+      let changed = false;
+      const nextProfiles: Fields = {};
+      for (const [profKey, rawProf] of Object.entries(profiles)) {
+        const prof = object(rawProf);
+        if (Array.isArray(prof.node_ids) && prof.node_ids.includes(oldId)) {
+          changed = true;
+          nextProfiles[profKey] = {
+            ...prof,
+            node_ids: prof.node_ids.map((id) => (id === oldId ? newId : id)),
+          };
+        } else {
+          nextProfiles[profKey] = rawProf;
+        }
+      }
+      if (changed) {
+        wsDoc.profiles = nextProfiles;
+        atomicWriteJsonFormatted(wsProfilesPath, wsDoc, 0o644);
+        updatedFiles.push(wsProfilesPath);
+      }
+    }
+  }
+
+  // 3. Update ~/.config/opl-flow/fleet/routes.json
+  if (renamedId && routesDoc && Object.hasOwn(routesMap, oldId)) {
+    const nextRoutesDoc: Fields = {
+      ...routesDoc,
+      routes: renameKeyPreservingOrder(routesMap, oldId, newId),
+    };
+    atomicWriteJsonFormatted(routesPath, nextRoutesDoc, 0o600);
+    updatedFiles.push(routesPath);
+  }
+
+  // 4. Update ~/.config/opl-gemini-companion/config.json if host override exists
+  if (configDoc && inConfig) {
+    const prevOverride = object(remoteHostsMap[oldId]);
+    const nextOverride: Fields = { ...prevOverride };
+    if (!inNodes || Object.hasOwn(prevOverride, 'display_name')) {
+      nextOverride.display_name = finalDisplayName;
+    }
+    const nextConfigDoc: Fields = {
+      ...configDoc,
+      remote_hosts: renameKeyPreservingOrder(remoteHostsMap, oldId, newId, nextOverride),
+    };
+    atomicWriteJsonFormatted(configPath, nextConfigDoc, 0o600);
+    updatedFiles.push(configPath);
+  }
+
+  // 5. Update local self-inventory node_id if renaming local host
+  if (renamedId) {
+    const resolvedFleetState = explicitFleetState || path.join(home(), '.local/state/opl-flow/fleet');
+    const inventoryPath = path.join(resolvedFleetState, 'inventory.json');
+    if (fs.existsSync(inventoryPath)) {
+      const invDoc = readObject(inventoryPath);
+      if (invDoc.node_id === oldId) {
+        invDoc.node_id = newId;
+        atomicWriteJsonFormatted(inventoryPath, invDoc, 0o600);
+        updatedFiles.push(inventoryPath);
+      }
+    }
+  }
+
+  if (process.env.OPL_SKIP_BRIDGE_PROBE_ON_IDENTITY_UPDATE !== '1') {
+    await probeFleetNodesForBridge(stateRoot).catch(() => {});
+  }
+
+  return {
+    node_id: newId,
+    previous_node_id: oldId,
+    display_name: finalDisplayName,
+    renamed_id: renamedId,
+    updated_files: updatedFiles,
+  };
 }

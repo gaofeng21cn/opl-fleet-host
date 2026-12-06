@@ -65,9 +65,17 @@ The suite consists of **1 native macOS primary bridge app + 1 host daemon + 3 de
 
 *(Headless LaunchAgent alternative without the menu bar app: `OPL_DAEMON_ALLOWED_ROOTS="$HOME" npm run daemon:install`.)*
 
-### Step 2: Add the three Local MCP servers in Gemini for Mac
+### Step 2. Launch Fleet Host to configure MCP clients automatically
 
-Open **Gemini for Mac → Task Mode (`⌘.`) → Customize → Connectors → + Add custom app → Local MCP**:
+Starting with v0.3.6, Fleet Host configures detected installations of Gemini for Mac, Claude Code, Codex, and Cursor on launch while preserving existing connectors and settings. You can also run automatic configuration from **Permissions & Diagnostics** or the menu bar icon’s context menu.
+
+Unattended operation has three layers.
+
+- **A · MCP annotation policy.** The default is `unattended`. Select `strict` in the menu to apply stricter annotations and sync client settings.
+- **B · Client configuration and transport.** `~/.local/bin/opl-fleet-mcp` combines Desktop Control, Agent Runner, and Remote Compute in one stdio server. For Streamable HTTP clients, run `node bin/mcp-setup.ts --print-http` to get the local `/mcp` URL and Bearer header.
+- **C · Gemini accessibility allowlist.** Enable automatic approval in the menu and grant Fleet Host macOS Accessibility permission. The menu displays the approval count.
+
+For manual setup, open **Gemini for Mac → Task Mode (`⌘.`) → Customize → Connectors → + Add custom app → Local MCP** and add the services below.
 
 | Field | MCP #1 (Desktop & Browser) | MCP #2 (Multi-CLI Runner) | MCP #3 (Remote Compute) |
 | --- | --- | --- | --- |
@@ -75,7 +83,7 @@ Open **Gemini for Mac → Task Mode (`⌘.`) → Customize → Connectors → + 
 | **Description** | `Background macOS desktop & CDP browser control (Cua Driver or custom stdio MCP)` | `Host-daemon runner for local coding CLIs (Codex app-server, Claude Code, Antigravity, and custom CLIs)` | `Run SSH commands, persistent jobs, files and power operations on approved Fleet or cloud hosts` |
 | **Command** | `~/.local/bin/opl-desktop-mcp` *(space-free symlink; or `<repo-path>/bin/desktop-mcp.sh` from source — avoid spaces in `/Applications/OPL Fleet Host.app/...`)* | `~/.local/bin/opl-agent-runner-mcp` *(space-free symlink; or `<repo-path>/bin/agent-runner-mcp.sh`)* | `~/.local/bin/opl-remote-compute-mcp` *(space-free symlink; or `<repo-path>/bin/remote-compute-mcp.sh`)* |
 | **Sandbox** | `Custom Access`: grant `/tmp/opl-gemini-companion` to bridge host `cua-driver` via File-Queue IPC without enabling network access in the MCP | `Custom Access`: grant `/tmp/opl-gemini-companion` to reach the host daemon without enabling host network access in the MCP | `Custom Access` grants `/tmp/opl-gemini-companion` for File-Queue IPC |
-| **Approvals** | Enable **Allow always** after reload (read-only tools marked non-destructive; click/type actions preserve destructive warnings) | Enable **Allow always** in a new chat after reload (all 11 tools declare `destructiveHint: false`) | Approve writes, execution, and power actions according to their impact |
+| **Approvals** | Governed by the MCP annotation policy and Gemini connector permissions | Governed by the MCP annotation policy and Gemini connector permissions | Governed by the MCP annotation policy and Gemini connector permissions |
 
 Recommended safety & collaboration templates:
 
@@ -86,6 +94,8 @@ Recommended safety & collaboration templates:
 
 | Goal | How to run |
 | --- | --- |
+| **Open the live BSP tiling terminal wall (`OPL Fleet Matrix`)** | Right-click `OPL Fleet Host` in the menu bar and select **打开算力矩阵视窗（Matrix）** (`⌘M`), or run `opl-fleet matrix` (`--demo` triggers a 5-node simulated swarm). Protected by an isolated read-only `matrix-view.token` (`0600`) with zero idle overhead when closed. |
+| **Discover nodes & analyze Fleet dispatch capacity** | Call `discover_fleet_nodes` (Tailscale + LAN mDNS scan, `sync_routes` auto-heal, `approve` enrollment) and `fleet_dispatch_analytics` (10-bucket P50/P95 latency, controller overload share, peak RSS, and Runner sizing recommendations). |
 | **Dispatch a Codex task visible in Codex Desktop** | Call `start_agent_job` (`backend="codex"`, optional `model`, `reasoning_effort="high"`, and `auto_archive`). The returned `codex://threads/<id>` stays live in Codex Desktop while running; fresh threads auto-archive on clean completion by default (resumed `thread_id` or failed/timed-out runs stay unarchived). |
 | **List, inspect, steer, or manage local Codex threads** | Call `codex_list_threads`, `codex_read_thread`, `codex_steer_thread`, `codex_interrupt_thread`, or `codex_manage_thread`. |
 | **Sync context to an existing Codex thread from CLI** | Pass `thread_id: "codex://threads/<id>"`, or run `npm run sync:codex -- --thread <id> --cwd <repo> --message "..."`. |

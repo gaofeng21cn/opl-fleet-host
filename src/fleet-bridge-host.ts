@@ -31,10 +31,13 @@ export interface BridgeNotificationEvent {
 
 export interface InflightRemoteJobEntry {
   job_id: string;
+  run_id?: string;
+  kind?: 'exec' | 'job' | 'repo_sync' | 'repo_job';
   host_id: string;
   started_at: string;
   summary: string;
   cwd?: string;
+  origin_node?: string;
   origin_carrier?: string;
   origin_context?: string;
   route_channel?: string | null;
@@ -48,12 +51,14 @@ export interface BridgeNodeSnapshot {
   network_tier: string | null;
   live_state: 'ready_lan' | 'ready_tailscale' | 'leased' | 'sleeping_wakeable' | 'drift' | 'offline';
   hardware_summary: string | null;
-  active_lease_owner: string | null;
+  active_lease_owner: StringOrNull;
   wake_capable: boolean;
   sleep_capable: boolean;
   is_local: boolean;
   priority: number;
 }
+
+type StringOrNull = string | null;
 
 export interface FleetHostBridgeSnapshot {
   schema: 'opl_fleet_host_bridge_snapshot.v1';
@@ -97,6 +102,10 @@ export function inflightJobsPath(stateRoot = defaultStateRoot()): string {
   return path.join(stateRoot, 'inflight-remote-jobs.json');
 }
 
+function canonicalRunId(entry: InflightRemoteJobEntry): string {
+  return entry.run_id || `rc-job-${entry.job_id}`;
+}
+
 export function readFleetHostBridgeSnapshot(stateRoot = defaultStateRoot()): FleetHostBridgeSnapshot {
   const empty: FleetHostBridgeSnapshot = {
     schema: 'opl_fleet_host_bridge_snapshot.v1',
@@ -107,19 +116,66 @@ export function readFleetHostBridgeSnapshot(stateRoot = defaultStateRoot()): Fle
     notifications: [],
   };
   const loaded = readJsonFile<Partial<FleetHostBridgeSnapshot>>(bridgeHostSnapshotPath(stateRoot), empty);
-  const inflight = new Set(readInflightRemoteJobs(stateRoot).map((job) => `rc-job-${job.job_id}`));
-  const cutoff = Date.now() - 10 * 60_000;
+  const nowMs = Date.now();
+  const rawInflight = readInflightRemoteJobs(stateRoot);
+  // Prune any orphaned synchronous exec/repo_sync entry older than 12 minutes whose caller process vanished
+  const activeInflight = rawInflight.filter((entry) => {
+    if (entry.kind === 'exec' || entry.kind === 'repo_sync') {
+      const ageMs = nowMs - Date.parse(entry.started_at);
+      if (Number.isFinite(ageMs) && ageMs > 12 * 60_000) return false;
+    }
+    return true;
+  });
+  const inflightByRunId = new Map<string, InflightRemoteJobEntry>();
+  for (const entry of activeInflight) {
+    inflightByRunId.set(canonicalRunId(entry), entry);
+  }
+
+  const jobCutoff = nowMs - 10 * 60_000;
+  const syncCutoff = nowMs - 5_000;
   const recent = Array.isArray(loaded.recent_dispatches) ? loaded.recent_dispatches : [];
-  const recentDispatches = recent.filter((item) => !(
-    item.status === 'started' && item.run_id.startsWith('rc-job-') &&
-    !inflight.has(item.run_id) && Date.parse(item.started_at) < cutoff
-  ));
+  const filteredDispatches = recent.filter((item) => {
+    if (item.status !== 'started') return true;
+    if (inflightByRunId.has(item.run_id)) return true;
+    if (item.run_id.startsWith('rc-exec-') || item.run_id.startsWith('rc-repo-')) {
+      return Date.parse(item.started_at) >= syncCutoff;
+    }
+    if (item.run_id.startsWith('rc-job-')) {
+      return Date.parse(item.started_at) >= jobCutoff;
+    }
+    return true;
+  });
+
+  // Ensure every active in-flight entry is guaranteed to appear as a visible `started` record
+  const existingRunIds = new Set(filteredDispatches.map((d) => d.run_id));
+  const synthesized: BridgeDispatchRecord[] = [];
+  for (const [runId, job] of inflightByRunId.entries()) {
+    if (existingRunIds.has(runId)) continue;
+    synthesized.push({
+      run_id: runId,
+      origin_node: job.origin_node || localNodeLabel(),
+      origin_carrier: job.origin_carrier || 'mcp',
+      origin_context: job.origin_context ?? (job.cwd ? path.basename(job.cwd) : null),
+      executed_on: job.host_id,
+      route_channel: job.route_channel ?? null,
+      command_summary: job.summary,
+      status: 'started',
+      started_at: job.started_at,
+      finished_at: job.started_at,
+      duration_ms: 0,
+      exit_code: null,
+      woken: Boolean(job.woken),
+      fallback: false,
+    });
+  }
+
+  const mergedDispatches = [...synthesized, ...filteredDispatches];
   return {
     schema: 'opl_fleet_host_bridge_snapshot.v1',
     updated_at: typeof loaded.updated_at === 'string' ? loaded.updated_at : empty.updated_at,
-    remote_running_jobs: inflight.size,
+    remote_running_jobs: activeInflight.length,
     nodes: Array.isArray(loaded.nodes) ? loaded.nodes : [],
-    recent_dispatches: recentDispatches,
+    recent_dispatches: mergedDispatches,
     notifications: Array.isArray(loaded.notifications) ? loaded.notifications : [],
   };
 }
@@ -163,8 +219,11 @@ export function recordBridgeDispatchAndNotify(
   const stateRoot = opts.stateRoot || defaultStateRoot();
   try {
     const snap = readFleetHostBridgeSnapshot(stateRoot);
-    const filtered = snap.recent_dispatches.filter((item) => item.run_id !== record.run_id);
-    snap.recent_dispatches = [record, ...filtered].slice(0, 25);
+    const others = snap.recent_dispatches.filter((item) => item.run_id !== record.run_id);
+    const combined = [record, ...others];
+    const startedRecords = combined.filter((item) => item.status === 'started');
+    const finishedRecords = combined.filter((item) => item.status !== 'started').slice(0, 25);
+    snap.recent_dispatches = [...startedRecords, ...finishedRecords];
 
     const notifications = [...snap.notifications];
     const originText = record.origin_context
@@ -215,8 +274,7 @@ export function recordBridgeDispatchAndNotify(
       return true;
     }).slice(0, 30);
 
-    const inflight = readInflightRemoteJobs(stateRoot);
-    snap.remote_running_jobs = inflight.length;
+    snap.remote_running_jobs = readInflightRemoteJobs(stateRoot).length;
     snap.updated_at = new Date().toISOString();
     atomicWritePrivateJson(bridgeHostSnapshotPath(stateRoot), snap);
   } catch {
