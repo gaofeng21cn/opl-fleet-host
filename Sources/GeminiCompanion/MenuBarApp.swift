@@ -600,6 +600,8 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
             }
         case "open_matrix_wall":
             openMatrixViewport()
+        case "open_fda_settings":
+            openFullDiskAccessSystemSettings()
         case "open_flow_dashboard":
             launchInstalledApp(named: ["One Person Lab.app"])
         case "open_bridge_popover":
@@ -1657,6 +1659,13 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
 
     @objc private func openFullDiskAccessGuide() {
         promptForFullDiskAccess(interactive: true)
+    }
+
+    private func openFullDiskAccessSystemSettings() {
+        popover.performClose(nil)
+        let fdaUrl = URL(string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_AllFiles")
+            ?? URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")!
+        NSWorkspace.shared.open(fdaUrl)
     }
 
     private func promptForFullDiskAccess(interactive: Bool) {
