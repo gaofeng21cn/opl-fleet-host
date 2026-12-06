@@ -65,6 +65,7 @@ jobs:
       volume_name: "OPL Fleet Host"
       bundle_id: io.github.gaofeng21cn.opl-fleet-host
       display_name: "OPL Fleet Host"
+      brew_cask: opl-fleet-host
       expected_team_id: SVVC4TA784
       signing_identity: "Developer ID Application: FENG GAO (SVVC4TA784)"
       expected_feed_url: "https://github.com/gaofeng21cn/opl-fleet-host/releases/latest/download/appcast.xml"
@@ -111,13 +112,16 @@ jobs:
               --dir dist
           else
             (cd dist && sha256sum --check OPL-Fleet-Host.dmg.sha256)
-            printf 'OPL Fleet Host %s\n\nSigned and notarized universal macOS self-contained App with Sparkle 2 in-app automatic updates alongside Homebrew Cask. Source: %s.\n' \
-              "${RELEASE_TAG#v}" "$SOURCE_SHA" > "$RUNNER_TEMP/release-notes.md"
+            notes_file="dist/release-notes.md"
+            if [ ! -s "$notes_file" ]; then
+              notes_file="$RUNNER_TEMP/release-notes.md"
+              printf '## 更新亮点\n\n- 例行版本更新与签名公证产物同步。\n' > "$notes_file"
+            fi
             gh release create "$RELEASE_TAG" \
               --repo "$REPOSITORY" \
               --verify-tag \
               --title "OPL Fleet Host $GITHUB_REF_NAME" \
-              --notes-file "$RUNNER_TEMP/release-notes.md" \
+              --notes-file "$notes_file" \
               dist/OPL-Fleet-Host.dmg \
               dist/OPL-Fleet-Host.dmg.sha256 \
               dist/appcast.xml
@@ -190,6 +194,13 @@ jobs:
               if res.returncode != 0:
                   raise SystemExit(f"Ed25519 verification failed: {res.stderr.strip()}")
           PY
+
+      - name: Notify Homebrew Tap Cask Sync
+        uses: gaofeng21cn/opl-release/.github/actions/notify-homebrew-tap@v1
+        with:
+          target: opl-fleet-host
+          release_tag: ${{ github.ref_name }}
+          dispatch_token: ${{ secrets.OPL_HOMEBREW_TAP_TOKEN }}
 
   emit-receipt:
     needs:
