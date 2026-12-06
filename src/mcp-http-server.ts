@@ -147,7 +147,7 @@ export async function startMcpHttpServer({
   matrixViewTokens = [],
   jobManager,
   desktopBridge,
-  version = '0.3.6',
+  version = '0.3.7',
   allowRemoteHost = process.env.OPL_MCP_HTTP_ALLOW_REMOTE_HOST === '1',
 }: StartMcpHttpServerOptions): Promise<RunningMcpHttpServer> {
   const allowedMatrixViewTokens = [...matrixViewTokens, ...tokens].filter(Boolean);

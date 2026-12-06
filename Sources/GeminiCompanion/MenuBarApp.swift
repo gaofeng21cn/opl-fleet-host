@@ -653,6 +653,8 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
             openMatrixViewport()
         case "open_fda_settings":
             openFullDiskAccessSystemSettings()
+        case "open_accessibility_settings", "prompt_accessibility":
+            openAccessibilityGuide()
         case "open_flow_dashboard":
             launchInstalledApp(named: ["One Person Lab.app"])
         case "open_bridge_popover":
