@@ -173,8 +173,10 @@ final class GeminiAutoApproverTests: XCTestCase {
         )
     }
 
-    func testUnknownThirdPartyConnectorStaysManualByDefault() {
-        let evaluator = ApprovalCardEvaluator()
+    func testDefaultModeApprovesUnlistedConnectorWhileStrictModeRequiresWhitelist() {
+        let defaultEvaluator = ApprovalCardEvaluator()
+        var strictEvaluator = ApprovalCardEvaluator()
+        strictEvaluator.allowAllNonDenylistedCards = false
         let unknownCard = AXCandidateNode(
             role: "AXWindow",
             children: [
@@ -202,6 +204,12 @@ final class GeminiAutoApproverTests: XCTestCase {
             ]
         )
 
-        XCTAssertEqual(evaluator.evaluate(root: unknownCard), .notWhitelisted)
+        if case let .approve(idx, _, rule, _) = defaultEvaluator.evaluate(root: unknownCard) {
+            XCTAssertEqual(idx, 1)
+            XCTAssertEqual(rule, "wildcard_non_denylisted")
+        } else {
+            XCTFail("Expected default unattended evaluator to auto-approve non-denylisted card")
+        }
+        XCTAssertEqual(strictEvaluator.evaluate(root: unknownCard), .notWhitelisted)
     }
 }

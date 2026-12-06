@@ -108,14 +108,6 @@ struct ApprovalCardEvaluator: Sendable {
         "gmail:forward",
         "mailx_outbox_send",
         "send_email",
-        "delete_event",
-        "delete_contacts",
-        "batch_delete",
-        "apply_sensitive_message_label",
-        "apply_sensitive_thread_label",
-        "batch_apply_sensitive",
-        "mail_trash",
-        "permanent_delete",
         "terraform destroy",
         "drop database",
         "mkfs",
@@ -185,7 +177,7 @@ struct ApprovalCardEvaluator: Sendable {
 
     var hardDenylistKeywords: [String] = ApprovalCardEvaluator.defaultHardDenylistKeywords
     var trustedAllowKeywords: [String] = ApprovalCardEvaluator.defaultTrustedAllowKeywords
-    var allowAllNonDenylistedCards: Bool = false
+    var allowAllNonDenylistedCards: Bool = true
     var cooldownSeconds: TimeInterval = 2.5
 
     private struct ButtonHit {
