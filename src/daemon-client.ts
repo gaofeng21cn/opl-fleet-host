@@ -54,16 +54,33 @@ interface DaemonContext {
   token: string;
 }
 
-function readDaemonContext(stateRoot: string): DaemonContext | null {
-  const paths = getDaemonPaths(stateRoot);
-  let meta: DaemonMeta;
-  let token: string;
+function readJsonIfPresent<T>(filePath: string | null): T | null {
+  if (!filePath) return null;
   try {
-    meta = JSON.parse(fs.readFileSync(paths.metaPath, 'utf8')) as DaemonMeta;
-    token = fs.readFileSync(paths.tokenPath, 'utf8').trim();
+    return JSON.parse(fs.readFileSync(filePath, 'utf8')) as T;
   } catch {
     return null;
   }
+}
+
+function readTokenIfPresent(filePath: string | null): string | null {
+  if (!filePath) return null;
+  try {
+    const val = fs.readFileSync(filePath, 'utf8').trim();
+    return val.length >= 32 ? val : null;
+  } catch {
+    return null;
+  }
+}
+
+function readDaemonContext(stateRoot: string): DaemonContext | null {
+  const paths = getDaemonPaths(stateRoot);
+  const meta =
+    readJsonIfPresent<DaemonMeta>(paths.metaPath) ??
+    readJsonIfPresent<DaemonMeta>(paths.persistentMetaPath);
+  const token =
+    readTokenIfPresent(paths.tokenPath) ??
+    readTokenIfPresent(paths.persistentTokenPath);
   if (!meta?.pid || !token) return null;
   return { paths, meta, token };
 }

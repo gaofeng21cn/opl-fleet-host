@@ -92,6 +92,7 @@ struct RuntimeLocation: Sendable {
 struct StatusSnapshot: Sendable {
     let meta: DaemonMeta?
     let alive: Bool
+    let tokenPresent: Bool
     let isAppHosted: Bool
     let fdaGranted: Bool
     let desktopDriver: DesktopDriverState
@@ -103,6 +104,7 @@ struct StatusSnapshot: Sendable {
     static let empty = StatusSnapshot(
         meta: nil,
         alive: false,
+        tokenPresent: false,
         isAppHosted: false,
         fdaGranted: false,
         desktopDriver: .missing,
@@ -461,6 +463,8 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         }
 
         switch command.action {
+        case "restart_daemon":
+            restartDaemon()
         case "wake_node":
             if let nodeId = command.arguments["node_id"], !nodeId.isEmpty {
                 let safe = nodeId.replacingOccurrences(of: "[^A-Za-z0-9._-]", with: "", options: .regularExpression)
@@ -578,14 +582,16 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         return errno == EPERM
     }
 
-    nonisolated private static func loadDaemonMeta(stateDir: String) -> (DaemonMeta?, Bool) {
+    nonisolated private static func loadDaemonMeta(stateDir: String) -> (DaemonMeta?, Bool, Bool) {
+        let fm = FileManager.default
+        let tokenPresent = fm.fileExists(atPath: "\(stateDir)/daemon.token")
         let metaURL = URL(fileURLWithPath: "\(stateDir)/daemon.json")
         guard let data = try? Data(contentsOf: metaURL),
               let meta = try? JSONDecoder().decode(DaemonMeta.self, from: data),
               let pid = meta.pid else {
-            return (nil, false)
+            return (nil, false, tokenPresent)
         }
-        return (meta, isPidAlive(pid))
+        return (meta, isPidAlive(pid), tokenPresent)
     }
 
     nonisolated private static func loadFleetBridgeDTO(stateDir: String) -> DaemonFleetBridgeDTO? {
@@ -633,7 +639,7 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         let label = self.launchAgentLabel
         Task { @MainActor [weak self] in
             await Task.detached(priority: .utility) {
-                let (existingMeta, existingAlive) = Self.loadDaemonMeta(stateDir: stateDir)
+                let (existingMeta, existingAlive, _) = Self.loadDaemonMeta(stateDir: stateDir)
                 if existingAlive, let existingPid = existingMeta?.pid {
                     Self.bootoutLegacyLaunchAgentSync(launchAgentLabel: label)
                     kill(Int32(existingPid), SIGTERM)
@@ -895,21 +901,24 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         hostedRunning: Bool,
         errSnapshot: String?
     ) -> StatusSnapshot {
-        let (meta, alive) = loadDaemonMeta(stateDir: stateDir)
+        let (meta, pidAlive, tokenPresent) = loadDaemonMeta(stateDir: stateDir)
+        let alive = pidAlive && tokenPresent
         let fdaGranted = hasFullDiskAccess()
         let desktopDriver = detectDesktopDriver()
         let (runningCount, recentJobs) = loadRecentJobs(stateDir: stateDir)
         let fleetBridge = loadFleetBridgeDTO(stateDir: stateDir)
+        let tokenErr = (pidAlive && !tokenPresent) ? "守护进程令牌已被系统临时目录清理，正在自动重建" : nil
         return StatusSnapshot(
             meta: meta,
             alive: alive,
+            tokenPresent: tokenPresent,
             isAppHosted: hostedRunning,
             fdaGranted: fdaGranted,
             desktopDriver: desktopDriver,
             runningCount: runningCount,
             recentJobs: recentJobs,
             fleetBridge: fleetBridge,
-            lastError: alive ? nil : errSnapshot
+            lastError: alive ? nil : (tokenErr ?? errSnapshot)
         )
     }
 
@@ -1005,6 +1014,17 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
             guard let self else { return }
             self.latestSnapshot = snapshot
             self.viewModel.snapshot = snapshot
+
+            // Auto-heal if /tmp GC unlinked daemon.json or daemon.token while child process stayed alive
+            if hostedRunning,
+               !self.intentionalStop,
+               !self.isRestarting,
+               (!snapshot.alive || !snapshot.tokenPresent),
+               let startedAt = self.daemonStartedAt,
+               Date().timeIntervalSince(startedAt) >= 5.0 {
+                self.restartDaemon()
+                return
+            }
 
             // 1. Drain any cross-slot actions sent to .host
             self.drainBridgeActions()

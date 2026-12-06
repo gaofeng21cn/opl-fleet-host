@@ -1673,3 +1673,56 @@ test('codex app-server jobs auto-archive fresh threads on clean completion and p
     fs.rmSync(stateDirDisabled, { recursive: true, force: true });
   }
 });
+
+test('startAgentDaemon mirrors credentials to persistentStateDir, falls back on /tmp unlink, and self-heals via refreshStateFiles', async () => {
+  const stateDir = `/tmp/opl-bridge-test-${process.pid}-persistent-heal`;
+  const persistentDir = `/tmp/opl-bridge-test-${process.pid}-persistent-home`;
+  fs.rmSync(stateDir, { recursive: true, force: true });
+  fs.rmSync(persistentDir, { recursive: true, force: true });
+
+  const prevPersistentEnv = process.env.OPL_PERSISTENT_HOST_STATE_DIR;
+  process.env.OPL_PERSISTENT_HOST_STATE_DIR = persistentDir;
+  const daemon = await startAgentDaemon({
+    stateRoot: stateDir,
+    persistentStateDir: persistentDir,
+    enableFileIpc: true,
+    stateKeepaliveMs: 0,
+  });
+  try {
+    assert.equal(fs.existsSync(daemon.paths.tokenPath), true);
+    assert.equal(fs.existsSync(daemon.paths.metaPath), true);
+    assert.equal(fs.existsSync(path.join(persistentDir, 'daemon.token')), true);
+    assert.equal(fs.existsSync(path.join(persistentDir, 'daemon.json')), true);
+    assert.equal(
+      fs.readFileSync(path.join(persistentDir, 'daemon.token'), 'utf8').trim(),
+      daemon.token,
+    );
+
+    // Simulate macOS clean-tmps unlinking /tmp/opl-gemini-companion/daemon.token and daemon.json
+    fs.rmSync(daemon.paths.tokenPath, { force: true });
+    fs.rmSync(daemon.paths.metaPath, { force: true });
+    assert.equal(fs.existsSync(daemon.paths.tokenPath), false);
+    assert.equal(fs.existsSync(daemon.paths.metaPath), false);
+
+    // 1) requestDaemon seamlessly falls back to persistent ~/.local/state/opl-fleet/host even before self-heal runs
+    const fallbackPing = await requestDaemon(
+      { action: 'ping' },
+      { stateRoot: stateDir, forceTransport: 'file_ipc', timeoutMs: 2000 },
+    );
+    assert.ok(fallbackPing && !fallbackPing.unavailable && fallbackPing.response.ok);
+
+    // 2) refreshStateFiles() re-materializes missing /tmp/opl-gemini-companion/daemon.token and daemon.json
+    daemon.refreshStateFiles();
+    assert.equal(fs.existsSync(daemon.paths.tokenPath), true);
+    assert.equal(fs.existsSync(daemon.paths.metaPath), true);
+    assert.equal(fs.readFileSync(daemon.paths.tokenPath, 'utf8').trim(), daemon.token);
+  } finally {
+    await daemon.stop();
+    assert.equal(fs.existsSync(path.join(persistentDir, 'daemon.json')), false);
+    assert.equal(fs.existsSync(path.join(persistentDir, 'daemon.token')), true);
+    if (prevPersistentEnv === undefined) delete process.env.OPL_PERSISTENT_HOST_STATE_DIR;
+    else process.env.OPL_PERSISTENT_HOST_STATE_DIR = prevPersistentEnv;
+    fs.rmSync(stateDir, { recursive: true, force: true });
+    fs.rmSync(persistentDir, { recursive: true, force: true });
+  }
+});
